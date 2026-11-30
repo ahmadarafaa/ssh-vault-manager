@@ -156,6 +156,7 @@ _ssh_failed() {  # <name>
 # Add a new server to the vault
 add_server() {
     ui_section "Add server"
+    echo
     ui_label "Name"; read -r name
 
     # IP validation loop
@@ -193,7 +194,7 @@ add_server() {
 
     ui_label "Group"; read -r group
     ui_label "Info"; read -r additional_info
-    ui_label "Password (hidden)"; read -rs password; echo
+    ui_label "Password" "" "(hidden)"; read -rs password; echo
 
     if ! validate_server_record "$name" "$username" "$group" "$additional_info" "$password"; then
         return 1
@@ -742,7 +743,7 @@ modify_server() {
     new_info="${new_info:-$current_info}"
 
     # Password prompt (separate, masked)
-    ui_label "Password (hidden)" "keep"; read -rs new_password
+    ui_label "Password" "keep" "(hidden)"; read -rs new_password
     echo
     new_password="${new_password:-$current_password}"
 

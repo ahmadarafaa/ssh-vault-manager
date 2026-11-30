@@ -12,7 +12,7 @@
 #   ui_ok / ui_warn / ui_err "msg"     ok   msg / warn msg / err  msg
 #   ui_hint / ui_info "msg"            hint msg / plain indented text
 #   ui_kv      "Label" "value"       aligned "label  value" line
-#   ui_label   "Label" [default]     form field label (values line up)
+#   ui_label   "Label" [default] [note]  form field label (values line up)
 #   ui_ask     "Question" [default]  single question: "  Question: "
 #   ui_confirm "Question" [y|n]      [y/N] prompt, returns 0 on yes
 #   ui_table   header [row...]       aligned columns, no borders
@@ -29,7 +29,7 @@
 
 UI_SEP=$'\x1f'
 UI_WIDTH=100
-UI_LABEL_WIDTH=19   # form labels incl. colon, e.g. "Password (hidden):"
+UI_LABEL_WIDTH=11   # form labels incl. colon, e.g. "IP address:"
 UI_TABLE_GAP=3      # spaces between table columns
 
 ui_init_colors() {
@@ -84,12 +84,14 @@ ui_kv() {
     printf '  %s%-*s%s %s\n' "$DIM" "${3:-12}" "$1" "$NC" "$2"
 }
 
-# ui_label <label> [default]   form field, e.g. "  Username [root]:   "
-# The colon stays next to the label and the typed values line up.
+# ui_label <label> [default] [note]   form field, e.g. "  Username:   [root] "
+# Labels share one short column; the default and note go in the value
+# column, so typed values line up no matter how long the default is.
 ui_label() {
-    local label="$1"
-    if [[ -n "${2:-}" ]]; then label+=" [$2]"; fi
-    printf '  %-*s ' "$UI_LABEL_WIDTH" "$label:"
+    local extra=""
+    if [[ -n "${2:-}" ]]; then extra+="[$2] "; fi
+    if [[ -n "${3:-}" ]]; then extra+="$3 "; fi
+    printf '  %-*s %s%s%s' "$UI_LABEL_WIDTH" "$1:" "$DIM" "$extra" "$NC"
 }
 
 # ui_ask <question> [default]   single question, e.g. "  Connect to #: "

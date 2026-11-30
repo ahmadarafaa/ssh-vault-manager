@@ -231,6 +231,7 @@ list_vaults() {
 # Create new vault
 create_vault() {
     ui_section "Create vault"
+    echo
     ui_ask "Vault name"; read -r vault_name
     
     if [[ -z "$vault_name" ]]; then
