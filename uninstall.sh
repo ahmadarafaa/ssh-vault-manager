@@ -18,7 +18,13 @@ set -eu
 # Default paths (same as install.sh)
 INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
 WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
-DATA_DIR="${HOME}/.svm"
+# Data directory: SVM_HOME (set by the svm-uninstall wrapper), the older
+# SVM_CONFIG_DIR, or ~/.svm
+DATA_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-${HOME}/.svm}}"
+case "$DATA_DIR" in "~"|"~/"*) DATA_DIR="$HOME${DATA_DIR#\~}" ;; esac
+case "$DATA_DIR" in
+  /|"$HOME"|"$HOME/") echo "Refusing to treat '$DATA_DIR' as the SVM data directory." >&2; exit 1 ;;
+esac
 BACKUP_DIR=""
 DEFAULT_BACKUP_DIR="${HOME}/svm-backup-$(date +%Y%m%d-%H%M%S)"
 
@@ -41,33 +47,38 @@ echo "${YELLOW}This helps prevent accidental or unauthorized removal of SSH Vaul
 echo
 
 # Self-contained passphrase verification function
+# Parameters must match SVM_CHECK_* in lib/encryption.sh.
 verify_uninstall_passphrase() {
-    # Check if .master_hash exists
-    if [ ! -f "$DATA_DIR/.master_hash" ]; then
+    if [ ! -f "$DATA_DIR/.master_check" ] && [ ! -f "$DATA_DIR/.master_hash" ]; then
         echo "${RED}❌ Master passphrase file not found. Uninstallation requires a valid installation.${NC}"
         return 1
     fi
 
-    # Read the passphrase
+    # Read the passphrase (no -r, matching how svm reads it)
     printf "Enter master passphrase to confirm uninstallation: "
     stty -echo
-    read -r input_pass
+    # shellcheck disable=SC2162
+    read input_pass
     stty echo
     printf "\n"
 
-    # Hash the input using the same method as the main application
-    input_hash=$(printf "%s" "$input_pass" | openssl dgst -sha256 | awk '{print $NF}')
-    stored_hash=$(cat "$DATA_DIR/.master_hash")
+    result=1
+    if [ -f "$DATA_DIR/.master_check" ]; then
+        # PBKDF2 verifier: the passphrase goes in on stdin, never argv.
+        check=$(printf '%s' "$input_pass" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -md sha512 -in "$DATA_DIR/.master_check" -pass stdin 2>/dev/null) || check=""
+        [ "$check" = "SVM-MASTER-CHECK-V1" ] && result=0
+        check=""
+    else
+        # Legacy unsalted SHA-256 hash (svm migrates it on the next login)
+        input_hash=$(printf "%s" "$input_pass" | openssl dgst -sha256 | awk '{print $NF}')
+        stored_hash=$(cat "$DATA_DIR/.master_hash")
+        [ "$input_hash" = "$stored_hash" ] && result=0
+    fi
 
     # Clear the passphrase from memory
     input_pass=""
-
-    # Compare hashes
-    if [ "$input_hash" = "$stored_hash" ]; then
-        return 0
-    else
-        return 1
-    fi
+    return $result
 }
 
 # Verify the master passphrase

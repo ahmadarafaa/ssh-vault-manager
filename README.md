@@ -82,6 +82,12 @@ sh install.sh
   ```sh
   sh install.sh --install-dir /your/path --wrapper /usr/local/bin/svm
   ```
+- Vaults and logs live in `~/.svm` by default. To keep them somewhere else
+  (an encrypted disk, a USB stick, …), choose the data directory at install
+  time; the `svm`, `svm-update` and `svm-uninstall` commands remember it:
+  ```sh
+  sh install.sh --data-dir /secure/disk/svm
+  ```
 - After install, you can run `svm` from any directory (ensure `~/.local/bin` is in your PATH).
 
 #### What does install.sh do?
@@ -185,43 +191,95 @@ svm
 # Vault Management → Export Vault → Choose format
 ```
 
+#### Cleaning Up After an Interrupted Session
+Decrypted data is wiped automatically when svm exits, including on Ctrl+C,
+`kill`, a closed terminal or a dropped connection. A session that could not
+clean up (`kill -9`, a crash, a power cut) is swept the next time svm starts.
+To sweep without logging in:
+```sh
+svm --cleanup
+```
+
 ## 🔧 Configuration
 
 ### Environment Variables
-| Variable         | Description                        | Default      |
-|------------------|------------------------------------|--------------|
-| `SVM_VAULT_DIR`  | Base directory for vaults          | `~/.svm`     |
-| `SVM_LOG_LEVEL`  | Logging level                      | `INFO`       |
-| `SVM_TIMEOUT`    | Connection timeout (seconds)       | `30`         |
+| Variable                  | Description                                              | Default  |
+|---------------------------|----------------------------------------------------------|----------|
+| `SVM_HOME`                | Data directory (vaults, logs, settings)                  | `~/.svm` |
+| `SVM_CONFIG_DIR`          | Older name for `SVM_HOME`, still accepted                | –        |
+| `SVM_NO_COLOR`, `NO_COLOR`| Disable colored output (also off when output is piped)   | unset    |
 
-### Configuration Files
+`SVM_HOME` can be set per command (`SVM_HOME=/mnt/usb/svm svm`) or in your
+shell profile. If you installed with `--data-dir`, the wrappers already set it.
 
 ### File Structure
 ```
-~/.svm/
+~/.svm/                          # or $SVM_HOME
 ├── vaults/
 │   ├── production-vault/
-│   │   ├── .vault.enc          # Encrypted server data
-│   │   ├── .svm.conf           # Vault configuration
-│   │   └── .connection.log     # Connection history
+│   │   ├── .vault.enc           # Encrypted server data
+│   │   ├── .svm.conf            # Vault configuration
+│   │   └── .connection.log      # Connection history
 │   └── staging-vault/
-├── .master_passphrase          # Encrypted master passphrase
-└── .vault_registry             # Vault registry
+├── logs/.security.log           # Security events
+├── exported-vaults/             # Default export location
+├── .master_check                # Master passphrase verifier (PBKDF2, no hash)
+├── .vault_registry              # Vault registry
+└── tmp/                         # Session temp files, only if $XDG_RUNTIME_DIR is unavailable
 ```
+
+## 🔢 Versions and Updates
+
+The `VERSION` file is the single source of the version number. Nothing else
+needs editing by hand.
+
+**Check what you are running**
+```sh
+svm --version
+# SSH Vault Manager v2.2.0 (commit eb98d10, installed 2026-11-30)
+# data: ~/.svm
+```
+The installer and updater record the exact commit and install date in a
+`BUILD_INFO` file next to the code, so the version shown is always the one
+that is installed.
+
+**Update an installation**
+```sh
+svm-update            # says "Already up to date" when nothing changed
+svm-update --dry-run  # shows e.g. "Would update: 2.2.0 -> 2.3.0"
+svm-update --force    # reinstall even if up to date
+```
+Updates replace the code only; vaults and settings are not touched.
+
+**Release a new version (maintainers)**
+1. List the changes under `## [Unreleased]` in `CHANGELOG.md` and commit them.
+2. Run:
+   ```sh
+   scripts/release.sh 2.3.0
+   ```
+   It checks the version is higher than the current one, writes `VERSION`,
+   turns `[Unreleased]` into `[2.3.0] - <date>`, then commits and tags `v2.3.0`.
+3. Publish: `git push --follow-tags`. Users get it with `svm-update`.
 
 ## 📁 Project Structure
 ```
 ssh-vault-manager/
-├── svm.sh         # Main orchestrator script (entrypoint, sources all modules)
+├── svm.sh              # Main orchestrator script (entrypoint, sources all modules)
+├── VERSION             # The version number (single source)
 ├── lib/
-│   ├── config.sh
+│   ├── config.sh       # Settings, data directory (SVM_HOME), version
+│   ├── ui.sh           # Terminal output: colors, messages, tables, prompts
 │   ├── encryption.sh
 │   ├── menu.sh
 │   ├── security.sh
 │   ├── server.sh
 │   ├── utils.sh
 │   └── vault.sh
-└── install.sh     # Installer script (user-local, portable)
+├── scripts/
+│   └── release.sh      # Bump VERSION, date the changelog, commit and tag
+├── install.sh          # Installer (user-local, portable; --data-dir)
+├── update.sh           # Updater (svm-update)
+└── uninstall.sh        # Uninstaller (svm-uninstall)
 ```
 
 ## 🛡️ Security Features

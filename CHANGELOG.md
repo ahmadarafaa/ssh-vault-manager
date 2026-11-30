@@ -4,6 +4,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Changed
+- New terminal style in the manner of standard Linux CLI tools. All output goes through a new `lib/ui.sh` module:
+  - `==>` section headers and `ok` / `warn` / `err` / `hint` status words; errors are written to stderr.
+  - Borderless, column-aligned tables that fit the terminal width (long values are cut with `…`).
+  - Grouped two-column menus and a `svm (vault) >` prompt.
+  - Aligned form labels with defaults in brackets, and `[y/N]`-style confirmations.
+  - No emojis and no hand-drawn boxes; colour is used only for meaning.
+- Colour is disabled automatically when output is not a terminal, or when `NO_COLOR` or `SVM_NO_COLOR` is set (`SVM_NO_COLOR` was documented before but had no effect).
+- Main menu: "Show configuration" is now `?` (`10` still works); the vault menu's "Back" is `b` (`0` still works).
+- Servers can be chosen by number or by name when connecting, modifying or removing.
+
+### Added
+- `svm --cleanup` wipes temporary files left by sessions that could not clean up (e.g. `kill -9`), without asking for the passphrase.
+- Custom data directory: `SVM_HOME` (default `~/.svm`; the previously documented but unused `SVM_CONFIG_DIR` is accepted too) and `install.sh --data-dir DIR`. The installed `svm`, `svm-update` and `svm-uninstall` wrappers remember it.
+- `svm --version` (`-V`) shows the version with the installed commit and date.
+- `scripts/release.sh X.Y.Z` bumps `VERSION`, dates the `[Unreleased]` changelog section, commits and tags the release.
+- `install.sh` and `update.sh` record the installed commit in `BUILD_INFO`.
+
+### Security
+- Master passphrase and vault passphrases are passed to `openssl` on a file descriptor instead of the command line, so they no longer appear in `ps` output.
+- Server passwords are passed to `sshpass` via the `SSHPASS` environment variable (`-e`) instead of `-p`.
+- SSH connections use `StrictHostKeyChecking=accept-new` instead of `no`: host keys are pinned on first use and a changed key is refused.
+- `ssh` is called with `--` before the destination, so a username starting with `-` (e.g. from an imported vault) cannot inject ssh options such as `ProxyCommand`.
+- The unsalted SHA-256 master hash (`.master_hash`) is replaced by a PBKDF2-protected verifier (`.master_check`). Existing installs are migrated automatically on the next successful login.
+- Decrypted vault data now lives in a per-session directory under `$XDG_RUNTIME_DIR/svm` (or `~/.svm/tmp`) instead of the shared, predictable `/tmp/.svm-temp`.
+- Failed login attempts are persisted across runs, so restarting no longer resets the lockout.
+- Plain text export now requires explicit confirmation.
+- Cleanup also runs on SIGHUP (terminal closed, connection dropped) and SIGQUIT, and the trap is set before the passphrase prompt. Cleanup wipes decrypted files first, before any output that could fail.
+- The decrypted server list is wiped before an SSH session starts, instead of staying on disk for the whole session.
+- Temporary files of sessions that could not clean up are swept at every startup (previously only when a vault was opened).
+- Global search shreds its per-vault temporary files instead of a plain `rm`.
+- Removed `lib/config_validator.sh` (unused; it `source`d config files and its integrity check accepted any file) and unused helpers `cache_command` (`eval`), `create_secure_temp` and `secure_file_operation` (`/tmp`).
+
+### Fixed
+- `svm-update` compares the installed and latest version/commit: it reports "Already up to date", refuses an accidental downgrade (unless `--force`), and shows `old -> new` after updating. Previously it always reinstalled and `--force` did nothing.
+- `install.sh` works from any current directory (it copied files from the current directory) and no longer copies the `.git` folder into the installation.
+- `VERSION` is the only version file (`version.txt` removed) and holds a plain `X.Y.Z`; the fallback when it is missing is `unknown` everywhere (one place used a hard-coded `2.0.0`).
+- The security log viewer read `.security.log` from the wrong folder.
+- A failed menu action (wrong server number, unreachable host, search with no results, global search without a selected vault, …) no longer quits svm; it returns to the menu.
+- svm no longer quits at startup when `TERM` is not set.
+- Saving a vault is now atomic. Previously a failed encryption deleted the existing vault file.
+- Decryption reads cipher, digest and PBKDF2 iterations from the vault header, so changing the config no longer makes existing vaults undecryptable. New vaults record the iteration count in the header.
+- Passwords may contain any character, including `|` (which used to corrupt the record). Passwords are now stored base64-encoded with a `b64:` prefix; passwords saved by older versions are still read as-is and are encoded the next time that server is saved. Plain text export shows the real password, and importing such an export restores it.
+- Other server fields reject `|` and line breaks, and names/usernames may not start with `-`. Input is read with `read -r`, so backslashes are kept.
+- Concurrent sessions no longer delete each other's temp files on exit.
+- Default per-vault config stored `VAULT_VERSION` as the literal text `${SVM_VERSION%.*}`.
+- Export/import paths starting with `~` are expanded correctly.
+- `install.sh` refuses to empty an `--install-dir` that is non-empty and not an SVM install (e.g. `$HOME`).
+- `uninstall.sh` reads the passphrase the same way as `svm` (previously a passphrase containing `\` could not be verified).
+- Exit cleanup no longer aborts halfway after a failed SSH connection (a bare `return` inside the EXIT trap propagated the SSH exit status under `set -e`).
+- Global search connections now use the same safe SSH options as the other connection paths.
+
 ## [2.1.2] - 2025-07-09
 ### Added
 - Added `svm-update` wrapper command for easier updates

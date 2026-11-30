@@ -10,8 +10,7 @@
 # Exit on error or undefined var
 set -eu
 
-# Set error trap handler
-trap 'error_exit "An error occurred during update"' INT TERM
+# Interrupt handling is set up once the temp download directory exists
 
 # Default XDG locations
 : "${XDG_DATA_HOME:=${HOME}/.local/share}"
@@ -99,11 +98,31 @@ if [ ! -d "$INSTALL_DIR" ]; then
     error_exit "Installation directory not found: $INSTALL_DIR"
 fi
 
+# Read a VERSION file as plain X.Y.Z ("v" prefix tolerated)
+read_version() {
+    local v
+    v=$(tr -d ' \t\r\n' < "$1" 2>/dev/null) || v=""
+    v="${v#v}"
+    echo "${v:-unknown}"
+}
+
+# Read one key from a BUILD_INFO file
+build_info() {  # <file> <key>
+    [ -f "$1" ] && sed -n "s/^$2=//p" "$1"
+}
+
+# 0 if $1 is a lower version than $2
+version_lt() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}
+
 # Check current version
-log "${BLUE}Checking current version...${NC}"
+log "${BLUE}Checking installed version...${NC}"
 if [ -f "$INSTALL_DIR/VERSION" ]; then
-    CURRENT_VERSION=$(cat "$INSTALL_DIR/VERSION")
-    log "Current version: ${GREEN}$CURRENT_VERSION${NC}"
+    CURRENT_VERSION=$(read_version "$INSTALL_DIR/VERSION")
+    CURRENT_COMMIT=$(build_info "$INSTALL_DIR/BUILD_INFO" commit)
+    CURRENT_COMMIT="${CURRENT_COMMIT:-unknown}"
+    log "Installed: ${GREEN}$CURRENT_VERSION${NC} (commit $CURRENT_COMMIT)"
 else
     error_exit "Cannot determine current version"
 fi
@@ -112,48 +131,64 @@ fi
 if ! git ls-remote --quiet "$REPO_URL" >/dev/null 2>&1; then
     error_exit "Invalid repository URL or repository not accessible: $REPO_URL"
 fi
-log "${GREEN}Repository validated: $REPO_URL${NC}"
 
-# Create backup
-if [ "$DRY_RUN" = "true" ]; then
-    log "${YELLOW}(Dry run) Would create backup at: $BACKUP_DIR${NC}"
+# Download the latest version (read-only, into a temp dir) to compare
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "${TMP_DIR}"' EXIT
+trap 'rm -rf "${TMP_DIR}"; error_exit "Update interrupted"' INT TERM
+log "${BLUE}Fetching latest version...${NC}"
+git clone --quiet --depth 1 "$REPO_URL" "$TMP_DIR" >/dev/null 2>&1 || error_exit "Failed to download update"
+LATEST_VERSION=$(read_version "$TMP_DIR/VERSION")
+LATEST_COMMIT=$(git -C "$TMP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
+log "Latest:    ${GREEN}$LATEST_VERSION${NC} (commit $LATEST_COMMIT)"
+
+# Decide
+if [ "$LATEST_VERSION" = "$CURRENT_VERSION" ] && [ "$LATEST_COMMIT" = "$CURRENT_COMMIT" ] && [ "$FORCE_UPDATE" != "true" ]; then
+    log "${GREEN}Already up to date ($CURRENT_VERSION).${NC} Use --force to reinstall."
+    exit 0
+fi
+if version_lt "$LATEST_VERSION" "$CURRENT_VERSION" && [ "$FORCE_UPDATE" != "true" ]; then
+    log "${YELLOW}The latest published version ($LATEST_VERSION) is older than the installed one ($CURRENT_VERSION).${NC}"
+    log "Nothing changed. Use --force to install it anyway."
+    exit 0
+fi
+if [ "$LATEST_VERSION" = "$CURRENT_VERSION" ]; then
+    CHANGE="$CURRENT_VERSION (commit $CURRENT_COMMIT -> $LATEST_COMMIT)"
 else
-    log "${BLUE}Creating backup...${NC}"
-    mkdir -p "$BACKUP_DIR" || error_exit "Failed to create backup directory"
-    cp -r "$INSTALL_DIR/." "$BACKUP_DIR/" || error_exit "Failed to create backup"
-    log "${GREEN}✅ Backup created at: $BACKUP_DIR${NC}"
+    CHANGE="$CURRENT_VERSION -> $LATEST_VERSION"
 fi
 
-# Update process
 if [ "$DRY_RUN" = "true" ]; then
-    log "${YELLOW}(Dry run) Would perform update from version $CURRENT_VERSION${NC}"
-    log "${YELLOW}(Dry run) No actual changes will be made${NC}"
-else
-    log "${BLUE}Starting update process...${NC}"
-    TMP_DIR=$(mktemp -d)
-    trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
-    
-    git clone --depth 1 "$REPO_URL" "$TMP_DIR" || error_exit "Failed to download update"
-    rm -rf "$INSTALL_DIR"/*
-    cp -R "$TMP_DIR"/* "$INSTALL_DIR"/ || error_exit "Failed to update files"
-    
-    chmod 755 "$INSTALL_DIR/svm.sh"
-    chmod 755 "$INSTALL_DIR/install.sh"
-    
-    log "${GREEN}✅ Update completed successfully${NC}"
+    log ""
+    log "${YELLOW}DRY RUN SUMMARY${NC}"
+    log "• Would back up the current installation to: $BACKUP_DIR"
+    log "• Would update: $CHANGE"
+    log "• Your vaults and settings are not touched by an update"
+    log "• No changes were made. Run again without --dry-run to update."
+    exit 0
 fi
 
-# Final summary
-if [ "$DRY_RUN" = "true" ]; then
-    log "\n${YELLOW}🔍 DRY RUN SUMMARY${NC}"
-    log "• Would backup current installation to: $BACKUP_DIR"
-    log "• Would update from version: $CURRENT_VERSION"
-    log "• No actual changes were made"
-    log "\n${BLUE}ℹ️  Now you are ready to run the actual update.${NC}"
-    log "${BLUE}Run the same command without --dry-run to proceed.${NC}"
-else
-    log "\n${GREEN}✅ UPDATE SUMMARY${NC}"
-    log "• Backup created at: $BACKUP_DIR"
-    log "• Updated from version: $CURRENT_VERSION"
-    log "\n${GREEN}SSH Vault Manager update completed successfully!${NC}"
-fi
+# Create backup of the code (vault data lives elsewhere and is not touched)
+log "${BLUE}Backing up current installation...${NC}"
+mkdir -p "$BACKUP_DIR" || error_exit "Failed to create backup directory"
+cp -r "$INSTALL_DIR/." "$BACKUP_DIR/" || error_exit "Failed to create backup"
+log "${GREEN}Backup created at: $BACKUP_DIR${NC}"
+
+# Update
+log "${BLUE}Installing $LATEST_VERSION...${NC}"
+rm -rf "${INSTALL_DIR:?}"/*
+cp -R "$TMP_DIR"/* "$INSTALL_DIR"/ || error_exit "Failed to update files"
+chmod 755 "$INSTALL_DIR/svm.sh" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/update.sh" "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
+{
+    echo "version=$LATEST_VERSION"
+    echo "commit=$LATEST_COMMIT"
+    echo "modified=no"
+    echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "source=$REPO_URL"
+} > "$INSTALL_DIR/BUILD_INFO"
+
+log ""
+log "${GREEN}UPDATE SUMMARY${NC}"
+log "• Updated: $CHANGE"
+log "• Previous installation backed up at: $BACKUP_DIR"
+log "• Check with: svm --version"

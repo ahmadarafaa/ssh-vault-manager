@@ -15,12 +15,14 @@ print_separator() {
     done
     printf "\n"
 }
+# Rows are joined with the unit separator (\x1f), not "|", because a decoded
+# password may contain "|".
 print_row() {
     if [[ -z "$1" ]]; then
         echo "[DEBUG] print_row called with empty argument, skipping" >&2
         return
     fi
-    IFS='|' read -r -a fields <<< "$1"
+    IFS=$'\x1f' read -r -a fields <<< "$1"
     printf "|"
     for ((i=0; i<col_count; i++)); do
         printf " %-*s |" "${col_widths[$i]}" "${fields[$i]}"
@@ -28,13 +30,66 @@ print_row() {
     printf "\n"
 }
 
-# Beautiful prompt function
+# Prompt shown by the menus (kept as a function for existing callers)
 get_beautiful_prompt() {
+    printf '\n'
+    ui_prompt
+}
+
+# Print the main menu
+print_main_menu() {
+    echo
+    ui_heading "Servers"
+    ui_menu_row 1 "Connect"            4 "Modify"
+    ui_menu_row 2 "Add"                5 "List"
+    ui_menu_row 3 "Remove"             6 "Search this vault"
+    echo
+    ui_heading "Vaults & tools"
+    ui_menu_row v "Vault management"   7 "Search all vaults"
+    ui_menu_row 8 "Logs"               9 "Verify integrity"
+    ui_menu_row s "Statistics"         h "Health check"
+    ui_menu_row "?" "Configuration"    c "Clear screen"
+    echo
+    ui_menu_row q "Quit"
+}
+
+# Return 0 if a vault is selected, otherwise explain and pause.
+_require_vault() {
     if [[ -n "$current_vault_name" ]]; then
-        echo -e "${CYAN}╭─ ${GREEN}🔐 Vault: ${YELLOW}$current_vault_name${NC} ${CYAN}─╮${NC}\n${CYAN}╰─ ${BLUE}Enter your choice: ${NC}"
-    else
-        echo -e "${CYAN}╭─ ${YELLOW}⚠️  No vault selected${NC} ${CYAN}─╮${NC}\n${CYAN}╰─ ${BLUE}Enter your choice: ${NC}"
+        return 0
     fi
+    ui_err "No vault selected"
+    ui_hint "Press v to create or select a vault"
+    continue_or_exit
+    return 1
+}
+
+show_configuration() {
+    ui_section "Configuration"
+    local key
+    while IFS= read -r key; do
+        ui_kv "$key" "${CONFIG[$key]}" 20
+    done < <(printf '%s\n' "${!CONFIG[@]}" | sort)
+}
+
+show_health_check() {
+    ui_section "Health check"
+    ui_ok "Base directory     ${base_vault_dir/#$HOME/\~}"
+    ui_ok "Vaults directory   ${vaults_dir/#$HOME/\~}"
+    ui_ok "Configuration      ${#CONFIG[@]} settings loaded"
+    if [[ -n "$current_vault_name" ]]; then
+        ui_ok "Current vault      $current_vault_name"
+        if [[ -f "$servers_file" ]]; then
+            ui_ok "Vault file         present"
+        else
+            ui_warn "Vault file         missing"
+        fi
+    else
+        ui_warn "Current vault      none selected"
+    fi
+    local vault_count
+    vault_count=$(find "$vaults_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+    ui_ok "Total vaults       $vault_count"
 }
 
 # Main menu
@@ -43,46 +98,47 @@ show_menu() {
     session_active=true
     while true; do
         if [[ "$show_menu_header" == "true" ]]; then
-            echo -e "\n${BLUE}=== SSH Vault Manager ===${NC}"
-            if [[ -n "$current_vault_name" ]]; then
-                echo -e "${CYAN}Active Vault: ${GREEN}$current_vault_name${NC}"
-                echo
-            fi
-            echo -e "${MAGENTA}V. Vault Management${NC}"
-            echo "1. Connect to Server"
-            echo "2. Add Server"
-            echo "3. Remove Server"
-            echo "4. Modify Server"
-            echo "5. List Servers"
-            echo "6. Search Servers (Current Vault)"
-            echo "7. Global Search (All Vaults)"
-            echo "8. View Connection Logs & Statistics"
-            echo "9. Verify Vault Integrity"
-            echo "10. Show Configuration"
-            echo "0. Quit"
-            echo -e "${YELLOW}c. Clear Screen${NC}"
-            echo -e "${YELLOW}s. Show Statistics${NC}"
-            echo -e "${YELLOW}h. Health Check${NC}"
+            print_main_menu
         fi
         show_menu_header=true
-        read -p "$(get_beautiful_prompt)" choice
+        read -r -p "$(get_beautiful_prompt)" choice
         case $choice in
             [vV]) show_vault_menu ;;
-            1) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && connect; fi ;;
-            2) if [[ -z "$current_vault_name" ]]; then if auto_create_default_vault; then prompt_passphrase && check_file && add_server && save_vault; continue_or_exit; else echo -e "${RED}Failed to create default vault. Please use 'V' to create a vault manually.${NC}"; continue_or_exit; fi; else prompt_passphrase && check_file && add_server && save_vault; continue_or_exit; fi ;;
-            3) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && remove_server && save_vault; continue_or_exit; fi ;;
-            4) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && modify_server && save_vault; continue_or_exit; fi ;;
-            5) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && list_servers && continue_or_exit; fi ;;
-            6) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && search_servers; continue_or_exit; fi ;;
-            7) prompt_passphrase; read -p "Enter search term for global search: " search_term; if [[ -z "$search_term" ]]; then echo -e "${YELLOW}Search term cannot be empty.${NC}"; continue_or_exit; else search_all_vaults "$search_term"; continue_or_exit; fi ;;
-            8) view_logs; continue_or_exit ;;
-            9) if [[ -z "$current_vault_name" ]]; then echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"; continue_or_exit; else prompt_passphrase && check_file && echo -e "${GREEN}Vault integrity verified successfully.${NC}"; continue_or_exit; fi ;;
-            10) echo -e "\n${BLUE}=== Current Configuration ===${NC}"; for key in "${!CONFIG[@]}"; do echo -e "${CYAN}$key${NC}: ${CONFIG[$key]}"; done; continue_or_exit ;;
+            1) _require_vault && { prompt_passphrase && check_file && connect || continue_or_exit; } ;;
+            2) if [[ -z "$current_vault_name" ]]; then
+                   if auto_create_default_vault; then
+                       prompt_passphrase && check_file && add_server && save_vault || true
+                   else
+                       ui_err "Could not create a default vault"
+                       ui_hint "Press v to create a vault manually"
+                   fi
+               else
+                   prompt_passphrase && check_file && add_server && save_vault || true
+               fi
+               continue_or_exit ;;
+            3) _require_vault && { prompt_passphrase && check_file && remove_server && save_vault || true; continue_or_exit; } ;;
+            4) _require_vault && { prompt_passphrase && check_file && modify_server && save_vault || true; continue_or_exit; } ;;
+            5) _require_vault && { prompt_passphrase && check_file && list_servers || true; continue_or_exit; } ;;
+            6) _require_vault && { prompt_passphrase && check_file && search_servers || true; continue_or_exit; } ;;
+            7) # needs only the master passphrase, not a selected vault
+               passphrase="$master_passphrase"
+               echo
+               ui_ask "Search all vaults"; read -r search_term
+               if [[ -z "$search_term" ]]; then
+                   ui_err "Search term cannot be empty"
+               else
+                   search_all_vaults "$search_term" || true
+               fi
+               continue_or_exit ;;
+            8) view_logs || true; continue_or_exit ;;
+            9) _require_vault && { prompt_passphrase && check_file && ui_ok "Vault '$current_vault_name' decrypted and verified" || true; continue_or_exit; } ;;
+            10|"?") show_configuration || true; continue_or_exit ;;
             0|[qQ]) cleanup ;;
-            [cC]) clear; banner ;;
-            [sS]) show_statistics; continue_or_exit ;;
-            [hH]) echo -e "\n${BLUE}=== System Health Check ===${NC}"; echo -e "${GREEN}✓${NC} Base directory: $base_vault_dir"; echo -e "${GREEN}✓${NC} Vaults directory: $vaults_dir"; echo -e "${GREEN}✓${NC} Configuration loaded: ${#CONFIG[@]} settings"; echo -e "${GREEN}✓${NC} Session active: $session_active"; if [[ -n "$current_vault_name" ]]; then echo -e "${GREEN}✓${NC} Current vault: $current_vault_name"; [[ -f "$servers_file" ]] && echo -e "${GREEN}✓${NC} Vault file exists" || echo -e "${YELLOW}!${NC} No vault file"; else echo -e "${YELLOW}!${NC} No vault selected"; fi; local vault_count=$(ls -1d "$vaults_dir"/* 2>/dev/null | wc -l); echo -e "${GREEN}✓${NC} Total vaults: $vault_count"; continue_or_exit ;;
-            *) echo -e "${RED}Invalid choice. Please try again.${NC}"; show_menu_header=false ;;
+            [cC]) clear 2>/dev/null || true; banner ;;
+            [sS]) show_statistics || true; continue_or_exit ;;
+            [hH]) show_health_check || true; continue_or_exit ;;
+            "") show_menu_header=false ;;
+            *) ui_err "Unknown option '$choice'"; show_menu_header=false ;;
         esac
     done
 }
@@ -90,57 +146,76 @@ show_menu() {
 # Add export_vault function
 export_vault() {
     if [[ -z "$current_vault_name" ]]; then
-        echo -e "${RED}No vault selected. Please use 'V' to select a vault first.${NC}"
+        ui_err "No vault selected. Please use 'V' to select a vault first."
         return
     fi
     if [[ ! -f "$servers_file" ]]; then
-        echo -e "${RED}No vault file found to export.${NC}"
+        ui_err "No vault file found to export."
         return
     fi
-    echo -e "\n${BLUE}=== Export Vault: $current_vault_name ===${NC}"
-    echo "1. Export as encrypted file (with new password)"
-    echo "2. Export as plain text (decrypted)"
-    read -p "Choose export type [1]: " export_type
+    ui_section "Export vault '$current_vault_name'"
+    echo
+    ui_menu_row 1 "Encrypted file (new password)"
+    ui_menu_row 2 "Plain text (unencrypted)"
+    echo
+    ui_ask "Export type" "1"; read -r export_type
     export_type="${export_type:-1}"
     local default_dest
     local export_dest
     local temp_file
 
     if [[ "$export_type" == "2" ]]; then
+        echo
+        ui_warn "A plain text export contains every server password unencrypted."
+        ui_info "     Anyone who can read the file, or a backup of it, gets all credentials."
+        local confirm_plain
+        ui_ask "Type 'yes' to continue"; read -r confirm_plain
+        if [[ "$confirm_plain" != "yes" ]]; then
+            ui_info "Plain text export cancelled."
+            return
+        fi
         temp_file="$(create_svm_temp_file 'export')"
         passphrase="$master_passphrase"
         if ! decrypt_vault "$servers_file" "$temp_file"; then
-            echo -e "${RED}Failed to decrypt vault for export.${NC}"
+            ui_err "Failed to decrypt vault for export."
             shred -zfu "$temp_file" 2>/dev/null
             continue_or_exit
             return
         fi
         # Remove all debug lines and od -c from the plain text export path
         # Only keep user-facing messages and export logic
-        vault_lines=("Name|IP|Username|Password|Port|Group|AdditionalInfo")
+        local us=$'\x1f'
+        vault_lines=("Name${us}IP${us}Username${us}Password${us}Port${us}Group${us}AdditionalInfo")
         while IFS= read -r line || [[ -n $line ]]; do
-            vault_lines+=("$line")
+            [[ -z "$line" ]] && continue
+            # Show the real password in the export
+            split_server_line "$line"
+            SERVER_FIELDS[3]=$(decode_password "${SERVER_FIELDS[3]:-}")
+            vault_lines+=("$(IFS="$us"; printf '%s' "${SERVER_FIELDS[*]}")")
         done < "$temp_file"
-        IFS='|' read -r -a headers <<< "${vault_lines[0]}"
+        IFS="$us" read -r -a headers <<< "${vault_lines[0]}"
         col_count=${#headers[@]}
         col_widths=()
         for ((i=0; i<col_count; i++)); do
             col_widths[$i]=${#headers[$i]}
         done
         for line in "${vault_lines[@]}"; do
-            IFS='|' read -r -a fields <<< "$line"
+            IFS="$us" read -r -a fields <<< "$line"
             for ((i=0; i<col_count; i++)); do
                 [[ ${#fields[$i]} -gt ${col_widths[$i]} ]] && col_widths[$i]=${#fields[$i]}
             done
         done
         # Set default export directory and prompt for destination
-        export_dir="$HOME/.svm/exported-vaults"
+        export_dir="$base_vault_dir/exported-vaults"
         mkdir -p "$export_dir"
         default_dest="$export_dir/${current_vault_name}_vault_export_$(date +%Y%m%d_%H%M%S).txt"
-        read -e -p "Enter export destination [${default_dest}]: " export_dest
+        echo
+        ui_info "Default: $default_dest"
+        read -e -p "  Destination (Enter for default): " export_dest
+        export_dest="${export_dest/#\~/$HOME}"
         if [[ -z "$export_dest" ]]; then
             export_dest="$default_dest"
-        elif [[ "$export_dest" == /* || "$export_dest" == ~* ]]; then
+        elif [[ "$export_dest" == /* ]]; then
             export_dest="$(realpath -m -- "$export_dest")"
         else
             export_dest="$(realpath -m -- "$SVM_LAUNCH_DIR/$export_dest")"
@@ -160,9 +235,9 @@ export_vault() {
           print_separator
         } > "$export_dest"
         if [[ $? -eq 0 ]]; then
-            echo -e "${GREEN}Vault exported (plain text) successfully to: $export_dest${NC}"
+            ui_ok "Vault exported (plain text) successfully to: $export_dest"
         else
-            echo -e "${RED}Failed to export vault as plain text.${NC}"
+            ui_err "Failed to export vault as plain text."
         fi
         shred -zfu "$temp_file" 2>/dev/null
         return
@@ -172,45 +247,48 @@ export_vault() {
         local max_attempts=3
         local attempt=1
         while (( attempt <= max_attempts )); do
-            read -s -p "[$attempt/$max_attempts] Enter a password for the exported encrypted file: " export_pass1; echo
-            read -s -p "[$attempt/$max_attempts] Confirm password: " export_pass2; echo
+            ui_ask "Export password ($attempt/$max_attempts)"; read -rs export_pass1; echo
+            ui_ask "Confirm password"; read -rs export_pass2; echo
             if [[ "$export_pass1" != "$export_pass2" ]]; then
-                echo -e "${RED}Passwords do not match. Try again.${NC}"
+                ui_err "Passwords do not match. Try again."
             elif [[ -z "$export_pass1" ]]; then
-                echo -e "${RED}Password cannot be empty. Try again.${NC}"
+                ui_err "Password cannot be empty. Try again."
             else
                 break
             fi
             ((attempt++))
         done
         if (( attempt > max_attempts )); then
-            echo -e "${RED}Maximum password attempts exceeded. Export aborted.${NC}"
+            ui_err "Maximum password attempts exceeded. Export aborted."
             return
         fi
         temp_file="$(create_svm_temp_file 'export')"
         passphrase="$master_passphrase"
         if ! decrypt_vault "$servers_file" "$temp_file"; then
-            echo -e "${RED}Failed to decrypt vault for export.${NC}"
+            ui_err "Failed to decrypt vault for export."
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
         # Set default export directory and prompt for destination
-        export_dir="$HOME/.svm/exported-vaults"
+        export_dir="$base_vault_dir/exported-vaults"
         mkdir -p "$export_dir"
         default_dest="$export_dir/${current_vault_name}_vault_export_$(date +%Y%m%d_%H%M%S).enc"
-        read -e -p "Enter export destination [${default_dest}]: " export_dest
+        echo
+        ui_info "Default: $default_dest"
+        read -e -p "  Destination (Enter for default): " export_dest
+        export_dest="${export_dest/#\~/$HOME}"
         if [[ -z "$export_dest" ]]; then
             export_dest="$default_dest"
-        elif [[ "$export_dest" == /* || "$export_dest" == ~* ]]; then
+        elif [[ "$export_dest" == /* ]]; then
             export_dest="$(realpath -m -- "$export_dest")"
         else
             export_dest="$(realpath -m -- "$SVM_LAUNCH_DIR/$export_dest")"
         fi
         passphrase="$export_pass1"
         if encrypt_vault "$temp_file" "$export_dest"; then
-            echo -e "${GREEN}Vault exported (encrypted) successfully to: $export_dest${NC}"
+            ui_ok "Vault exported (encrypted) successfully to: $export_dest"
         else
-            echo -e "${RED}Failed to export encrypted vault.${NC}"
+            ui_err "Failed to export encrypted vault."
         fi
         shred -zfu "$temp_file" 2>/dev/null
         return
@@ -219,10 +297,12 @@ export_vault() {
 
 # Add import_vault function
 import_vault() {
-    echo -e "\n${BLUE}=== Import Vault ===${NC}"
-    echo "1. Import from encrypted file"
-    echo "2. Import from plain text file"
-    read -p "Choose import type [1]: " import_type
+    ui_section "Import vault"
+    echo
+    ui_menu_row 1 "Encrypted file"
+    ui_menu_row 2 "Plain text file"
+    echo
+    ui_ask "Import type" "1"; read -r import_type
     import_type="${import_type:-1}"
     
     local import_file
@@ -230,14 +310,15 @@ import_vault() {
     local vault_name
     
     # Prompt for import file
-    read -e -p "Enter path to import file: " import_file
+    read -e -p "  File to import: " import_file
     if [[ -z "$import_file" ]]; then
-        echo -e "${RED}Import file path cannot be empty.${NC}"
+        ui_err "Import file path cannot be empty."
         return
     fi
     
     # Resolve the import file path
-    if [[ "$import_file" == /* || "$import_file" == ~* ]]; then
+    import_file="${import_file/#\~/$HOME}"
+    if [[ "$import_file" == /* ]]; then
         import_file="$(realpath -m -- "$import_file")"
     else
         import_file="$(realpath -m -- "$SVM_LAUNCH_DIR/$import_file")"
@@ -245,24 +326,24 @@ import_vault() {
     
     # Check if file exists
     if [[ ! -f "$import_file" ]]; then
-        echo -e "${RED}Import file not found: $import_file${NC}"
+        ui_err "Import file not found: $import_file"
         return
     fi
     
     # Prompt for vault name
-    read -p "Enter vault name for import: " vault_name
+    ui_ask "New vault name"; read -r vault_name
     if [[ -z "$vault_name" ]]; then
-        echo -e "${RED}Vault name cannot be empty.${NC}"
+        ui_err "Vault name cannot be empty."
         return
     fi
     
     # Check if vault already exists
     local vault_dir="$vaults_dir/$vault_name"
     if [[ -d "$vault_dir" ]]; then
-        echo -e "${YELLOW}Warning: Vault '$vault_name' already exists.${NC}"
-        read -p "Do you want to overwrite it? (y/N): " overwrite
+        ui_warn "Vault '$vault_name' already exists."
+        read -r -p "  Overwrite it? [y/N] " overwrite
         if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
-            echo -e "${YELLOW}Import cancelled.${NC}"
+            ui_info "Import cancelled."
             return
         fi
     fi
@@ -272,14 +353,14 @@ import_vault() {
     
     if [[ "$import_type" == "1" ]]; then
         # Import from encrypted file
-        echo -e "\n${BLUE}=== Import from Encrypted File ===${NC}"
+        ui_section "Import from encrypted file"
         
         # Prompt for password
         local import_pass
-        read -s -p "Enter password for the encrypted file: " import_pass; echo
+        ui_ask "File password"; read -rs import_pass; echo
         
         if [[ -z "$import_pass" ]]; then
-            echo -e "${RED}Password cannot be empty.${NC}"
+            ui_err "Password cannot be empty."
             return
         fi
         
@@ -289,14 +370,14 @@ import_vault() {
         # Try to decrypt the import file
         passphrase="$import_pass"
         if ! decrypt_vault "$import_file" "$temp_file"; then
-            echo -e "${RED}Failed to decrypt import file. Check the password.${NC}"
+            ui_err "Failed to decrypt import file. Check the password."
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
         
         # Validate the decrypted content
         if ! validate_vault_format "$temp_file"; then
-            echo -e "${RED}Invalid vault format in decrypted import file.${NC}"
+            ui_err "Invalid vault format in decrypted import file."
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
@@ -305,7 +386,7 @@ import_vault() {
         local vault_file="$vault_dir/.vault.enc"
         passphrase="$master_passphrase"
         if encrypt_vault "$temp_file" "$vault_file"; then
-            echo -e "${GREEN}Vault imported successfully to: $vault_name${NC}"
+            ui_ok "Vault imported successfully to: $vault_name"
             # Register vault in registry
             echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
             # Set as current vault
@@ -314,14 +395,14 @@ import_vault() {
             echo "$vault_name" > "$base_vault_dir/.current_vault"
             init_file_paths
         else
-            echo -e "${RED}Failed to import vault.${NC}"
+            ui_err "Failed to import vault."
         fi
         
         shred -zfu "$temp_file" 2>/dev/null
         
     else
         # Import from plain text file
-        echo -e "\n${BLUE}=== Import from Plain Text File ===${NC}"
+        ui_section "Import from plain text file"
         
         # Check if it's beautified table format
         local first_line
@@ -335,7 +416,7 @@ import_vault() {
             if convert_table_to_raw "$import_file" "$temp_converted_file"; then
                 final_import_file="$temp_converted_file"
             else
-                echo -e "${RED}Failed to convert table format.${NC}"
+                ui_err "Failed to convert table format."
                 [[ -f "$temp_converted_file" ]] && shred -zfu "$temp_converted_file" 2>/dev/null
                 return
             fi
@@ -343,7 +424,7 @@ import_vault() {
         
         # Validate the plain text format
         if ! validate_vault_format "$final_import_file"; then
-            echo -e "${RED}Invalid vault format in import file.${NC}"
+            ui_err "Invalid vault format in import file."
             [[ -f "$temp_converted_file" ]] && shred -zfu "$temp_converted_file" 2>/dev/null
             return
         fi
@@ -351,14 +432,19 @@ import_vault() {
         # Create a clean temporary file without the header line
         local clean_import_file="$(create_svm_temp_file 'clean')"
         
-        # Skip the first line (header) when importing
-        tail -n +2 "$final_import_file" > "$clean_import_file"
+        # Skip the first line (header) when importing, and store each record
+        # with an encoded password (plain text files contain real passwords)
+        local import_line
+        while IFS= read -r import_line || [[ -n "$import_line" ]]; do
+            [[ -z "$import_line" ]] && continue
+            normalize_server_line "$import_line"
+        done < <(tail -n +2 "$final_import_file") > "$clean_import_file"
         
         # Encrypt with current master passphrase
         local vault_file="$vault_dir/.vault.enc"
         passphrase="$master_passphrase"
         if encrypt_vault "$clean_import_file" "$vault_file"; then
-            echo -e "${GREEN}Vault imported successfully to: $vault_name${NC}"
+            ui_ok "Vault imported successfully to: $vault_name"
             # Register vault in registry
             echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
             # Set as current vault
@@ -367,7 +453,7 @@ import_vault() {
             echo "$vault_name" > "$base_vault_dir/.current_vault"
             init_file_paths
         else
-            echo -e "${RED}Failed to import vault.${NC}"
+            ui_err "Failed to import vault."
         fi
         
         # Clean up temporary files
@@ -424,16 +510,26 @@ convert_table_to_raw() {
         grep -v -i "name.*ip.*username" | \
         grep -v "^\+\-" | \
         while IFS= read -r line; do
-            # Remove leading and trailing |
-            line=$(echo "$line" | sed 's/^[[:space:]]*|//' | sed 's/|[[:space:]]*$//')
-            # Replace multiple spaces/tabs around | with single |
-            line=$(echo "$line" | sed 's/[[:space:]]*|[[:space:]]*/|/g')
-            # Trim leading/trailing spaces
-            line=$(echo "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-            # Only output if it's not empty and doesn't contain "Name" as first field
-            if [[ -n "$line" ]] && [[ ! "$line" =~ ^[Nn]ame\| ]]; then
-                echo "$line"
-            fi
+            # Remove the outer table borders
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#|}"
+            line="${line%"${line##*[![:space:]]}"}"
+            line="${line%|}"
+            [[ -z "${line//[[:space:]|]/}" ]] && continue
+            # Split by position: the password (4th column) is the only cell
+            # that may contain "|", so it is whatever lies between the first
+            # three and the last three cells.
+            split_server_line "$line"
+            local -a cells=()
+            local cell
+            for cell in "${SERVER_FIELDS[@]}"; do
+                cell="${cell# }"                          # one space of cell padding
+                cell="${cell%"${cell##*[! ]}"}"           # trailing padding
+                cells+=("$cell")
+            done
+            # Skip the header row
+            [[ "${cells[0]}" =~ ^[Nn]ame$ ]] && continue
+            (IFS='|'; printf '%s\n' "${cells[*]}")
         done >> "$output_file"
 }
 
@@ -442,38 +538,30 @@ show_vault_menu() {
     local show_menu_header=true
     while true; do
         if [[ "$show_menu_header" == "true" ]]; then
-            echo -e "\n${BLUE}=== Vault Management ===${NC}"
-            if [[ -n "$current_vault_name" ]]; then
-                echo -e "${CYAN}Current Vault: ${GREEN}$current_vault_name${NC}"
-            else
-                echo -e "${YELLOW}No vault selected${NC}"
-            fi
+            ui_section "Vault management"
             echo
-            echo "1. Create New Vault"
-            echo "2. List All Vaults"
-            echo "3. Select Vault"
-            echo "4. Import Vault"
-            echo "5. Export Vault"
-            echo "6. Rename Vault"
-            echo "7. Delete Vault"
-            echo "8. Vault Information"
-            echo "0. Back to Main Menu"
-            echo -e "${RED}q. Quit${NC}"
+            ui_menu_row 1 "Create vault"       5 "Export vault"
+            ui_menu_row 2 "List vaults"        6 "Rename vault"
+            ui_menu_row 3 "Select vault"       7 "Delete vault"
+            ui_menu_row 4 "Import vault"       8 "Vault information"
+            echo
+            ui_menu_row b "Back"               q "Quit"
         fi
         show_menu_header=true
-        read -p "$(get_beautiful_prompt)" choice
+        read -r -p "$(get_beautiful_prompt)" choice
         case $choice in
-            1) create_vault; continue_or_exit_vault_menu ;;
+            1) create_vault || true; continue_or_exit_vault_menu ;;
             2) list_vaults || true; continue_or_exit_vault_menu ;;
-            3) select_vault; continue_or_exit_vault_menu ;;
-            4) import_vault; continue_or_exit_vault_menu ;;
-            5) export_vault; continue_or_exit_vault_menu ;;
-            6) rename_vault; continue_or_exit_vault_menu ;;
-            7) delete_vault ;;
-            8) show_vault_info; continue_or_exit_vault_menu ;;
-            0) return 0 ;;
+            3) select_vault || true; continue_or_exit_vault_menu ;;
+            4) import_vault || true; continue_or_exit_vault_menu ;;
+            5) export_vault || true; continue_or_exit_vault_menu ;;
+            6) rename_vault || true; continue_or_exit_vault_menu ;;
+            7) delete_vault || true ;;
+            8) show_vault_info || true; continue_or_exit_vault_menu ;;
+            0|[bB]) return 0 ;;
             [qQ]) cleanup ;;
-            *) echo -e "${RED}Invalid choice. Please try again.${NC}"; show_menu_header=false ;;
+            "") show_menu_header=false ;;
+            *) ui_err "Unknown option '$choice'"; show_menu_header=false ;;
         esac
     done
 }

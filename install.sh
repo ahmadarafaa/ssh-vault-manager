@@ -1,7 +1,9 @@
 #!/usr/bin/env sh
 # Get script directory and read version
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SVM_VERSION=$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null | tr -d '\n' || echo "unknown")
+SVM_VERSION=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null) || SVM_VERSION=""
+SVM_VERSION="${SVM_VERSION#v}"
+SVM_VERSION="${SVM_VERSION:-unknown}"
 
 # ============================================================================
 # SSH Vault Manager Installer ${SVM_VERSION}
@@ -57,7 +59,9 @@ set -eu
 
 INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
 WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
-BASE_DIR="${HOME}/.svm"
+# Data directory (vaults, logs). Same rules as lib/config.sh: SVM_HOME, then
+# the older SVM_CONFIG_DIR, then ~/.svm. Can also be set with --data-dir.
+BASE_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-${HOME}/.svm}}"
 RESTORE_FROM_BACKUP=false
 CUSTOM_BACKUP_PATH=""
 
@@ -147,9 +151,9 @@ restore_from_backup() {
     fi
     
     # Clear target directory but keep the directory itself
-    rm -rf "$target_dir"/*
-    rm -rf "$target_dir"/.[!.]* 2>/dev/null || true
-    rm -rf "$target_dir"/..?* 2>/dev/null || true
+    rm -rf "${target_dir:?}"/*
+    rm -rf "${target_dir:?}"/.[!.]* 2>/dev/null || true
+    rm -rf "${target_dir:?}"/..?* 2>/dev/null || true
     
     # Copy backup data
     echo "Copying data from backup..."
@@ -256,10 +260,12 @@ EOF
 }
 
 usage() {
-  echo "Usage: $0 [--install-dir DIR] [--wrapper PATH]"
+  echo "Usage: $0 [--install-dir DIR] [--wrapper PATH] [--data-dir DIR]"
   echo
   echo "  --install-dir DIR  where to copy code (default: $INSTALL_DIR)"
   echo "  --wrapper PATH     where to place 'svm' wrapper (default: $WRAPPER_LINK)"
+  echo "  --data-dir DIR     where vaults and logs live (default: $BASE_DIR)"
+  echo "                     same as setting SVM_HOME"
   echo "  -h, --help         show this help and exit"
   exit 1
 }
@@ -271,12 +277,30 @@ while [ $# -gt 0 ]; do
       INSTALL_DIR="$2"; shift 2 ;;
     --wrapper)
       WRAPPER_LINK="$2"; shift 2 ;;
+    --data-dir)
+      BASE_DIR="$2"; shift 2 ;;
     -h|--help)
       usage ;;
     *)
       echo "Unknown option: $1"; usage ;;
   esac
 done
+
+# Normalise and validate the data directory
+case "$BASE_DIR" in
+  "~"|"~/"*) BASE_DIR="$HOME${BASE_DIR#\~}" ;;
+esac
+case "$BASE_DIR" in
+  /*) ;;
+  *) BASE_DIR="$(pwd)/$BASE_DIR" ;;
+esac
+while [ "$BASE_DIR" != "/" ] && [ "${BASE_DIR%/}" != "$BASE_DIR" ]; do BASE_DIR="${BASE_DIR%/}"; done
+case "$BASE_DIR" in
+  /|"$HOME")
+    echo "${RED}Refusing to use '$BASE_DIR' as the data directory.${NC}"; exit 1 ;;
+  *'"'*|*'$'*|*'`'*|*'\'*)
+    echo "${RED}The data directory path cannot contain \", \$, \` or \\.${NC}"; exit 1 ;;
+esac
 
 # Check for existing backups
 BACKUPS=$(find_backups)
@@ -442,9 +466,19 @@ esac
 
 # Mirror project into INSTALL_DIR
 if [ -d "$INSTALL_DIR" ]; then
-  rm -rf "$INSTALL_DIR"/*
-  rm -rf "$INSTALL_DIR"/.[!.]* 2>/dev/null || :
-  rm -rf "$INSTALL_DIR"/..?* 2>/dev/null || :
+  # The directory is emptied before copying, so refuse anything that is not
+  # empty and does not look like a previous SVM install (e.g. --install-dir ~).
+  case "$INSTALL_DIR" in
+    ""|/|"$HOME"|"$HOME/") echo "${RED}Refusing to install into '$INSTALL_DIR'.${NC}"; exit 1 ;;
+  esac
+  if [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ] && [ ! -f "$INSTALL_DIR/svm.sh" ]; then
+    echo "${RED}Refusing to overwrite '$INSTALL_DIR': it is not empty and is not an SVM installation.${NC}"
+    echo "Choose an empty directory with --install-dir."
+    exit 1
+  fi
+  rm -rf "${INSTALL_DIR:?}"/*
+  rm -rf "${INSTALL_DIR:?}"/.[!.]* 2>/dev/null || :
+  rm -rf "${INSTALL_DIR:?}"/..?* 2>/dev/null || :
 else
   mkdir -p "$INSTALL_DIR"
 fi
@@ -476,36 +510,43 @@ else
     echo "${GREEN}Using restored data directory: $BASE_DIR${NC}"
 fi
 
-# Copy all files (including hidden, except . and ..)
-# 1) regular
-cp -R * "$INSTALL_DIR"/
-# 2) hidden files
-cp -R .[!.]* "$INSTALL_DIR"/ 2>/dev/null || :
-cp -R ..?*  "$INSTALL_DIR"/ 2>/dev/null || :
+# Copy the project (from the installer's own directory, so it works from any
+# current directory). The git metadata is not needed at runtime.
+cp -R "$SCRIPT_DIR"/. "$INSTALL_DIR"/
+rm -rf "${INSTALL_DIR:?}/.git"
 
-# Create the svm wrapper
-cat > "$WRAPPER_LINK" <<EOF
-#!/usr/bin/env sh
-exec "$INSTALL_DIR/svm.sh" "\$@"
-EOF
-chmod +x "$WRAPPER_LINK"
+# Record what was installed (shown by `svm --version`)
+BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT="unknown"
+BUILD_MODIFIED="no"
+if [ "$BUILD_COMMIT" != "unknown" ] && [ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]; then
+  BUILD_MODIFIED="yes"
+fi
+{
+  echo "version=$SVM_VERSION"
+  echo "commit=$BUILD_COMMIT"
+  echo "modified=$BUILD_MODIFIED"
+  echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "source=$SCRIPT_DIR"
+} > "$INSTALL_DIR/BUILD_INFO"
 
-# Create the svm-update wrapper
-cat > "${XDG_BIN_HOME}/svm-update" <<EOF
+# The wrappers carry the data directory; an SVM_HOME set in the environment
+# still takes precedence.
+write_wrapper() {  # <path> <target script>
+  cat > "$1" <<EOF
 #!/usr/bin/env sh
-exec "${INSTALL_DIR}/update.sh" "\$@"
+: "\${SVM_HOME:=$BASE_DIR}"
+export SVM_HOME
+exec "$2" "\$@"
 EOF
-chmod +x "${XDG_BIN_HOME}/svm-update"
-
-# Create the svm-uninstall wrapper
-cat > "${XDG_BIN_HOME}/svm-uninstall" <<EOF
-#!/usr/bin/env sh
-exec "${INSTALL_DIR}/uninstall.sh" "\$@"
-EOF
-chmod +x "${XDG_BIN_HOME}/svm-uninstall"
+  chmod +x "$1"
+}
+write_wrapper "$WRAPPER_LINK" "$INSTALL_DIR/svm.sh"
+write_wrapper "${XDG_BIN_HOME}/svm-update" "$INSTALL_DIR/update.sh"
+write_wrapper "${XDG_BIN_HOME}/svm-uninstall" "$INSTALL_DIR/uninstall.sh"
 
 echo
 echo "${GREEN}${BOLD}✅ Installation complete!${NC}"
+echo "   • Version:  ${CYAN}$SVM_VERSION${NC} (commit $BUILD_COMMIT$( [ "$BUILD_MODIFIED" = yes ] && echo ', with local changes'))"
 echo "   • Code:     ${CYAN}$INSTALL_DIR${NC}"
 echo "   • Commands: ${CYAN}$(basename "$WRAPPER_LINK")${NC} (main command)"
 echo "              ${CYAN}svm-update${NC} (update utility)"

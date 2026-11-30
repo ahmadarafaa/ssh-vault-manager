@@ -4,45 +4,168 @@
 # SERVER MANAGEMENT MODULE
 # ============================================================================
 
+# Open an SSH session using a stored password.
+#   - The password reaches sshpass through the SSHPASS environment variable
+#     (-e), never the command line, so it is not visible in `ps`.
+#   - StrictHostKeyChecking=accept-new trusts a host key on first contact and
+#     refuses the connection if it later changes (protects against MITM).
+#   - "--" stops option parsing, so a username such as "-oProxyCommand=..."
+#     (e.g. from an imported vault) cannot be interpreted as an ssh option.
+ssh_with_password() {
+    local user="$1" host="$2" port="$3" pass="$4"
+    # The password is in memory now; no decrypted file should stay on disk
+    # for the length of the SSH session.
+    wipe_session_files
+    SSHPASS="$pass" sshpass -e ssh -p "$port" \
+        -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
+        -o StrictHostKeyChecking=accept-new \
+        -- "$user@$host"
+}
+
+# Connect with the stored password when sshpass is installed, otherwise fall
+# back to plain ssh (which prompts for the password). Same safety options.
+ssh_connect() {
+    local user="$1" host="$2" port="$3" pass="$4"
+    if command -v sshpass >/dev/null 2>&1; then
+        ssh_with_password "$user" "$host" "$port" "$pass"
+    else
+        wipe_session_files
+        ssh -p "$port" \
+            -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
+            -o StrictHostKeyChecking=accept-new \
+            -- "$user@$host"
+    fi
+}
+
+# Validate a free-text server field before it is stored.
+# Records are stored as "|"-separated lines, so "|" and newlines would corrupt
+# the vault. Usage: validate_server_field <label> <value> [allow_leading_dash]
+validate_server_field() {
+    local label="$1" value="$2" allow_dash="${3:-true}"
+    if [[ "$value" == *"|"* ]]; then
+        ui_err "$label cannot contain the '|' character."
+        return 1
+    fi
+    if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+        ui_err "$label cannot contain line breaks."
+        return 1
+    fi
+    if [[ "$allow_dash" != true && "$value" == -* ]]; then
+        ui_err "$label cannot start with '-'."
+        return 1
+    fi
+    return 0
+}
+
+# Validate the free-text fields of a server record.
+# The password may contain any character except line breaks ("|" is fine:
+# it is stored encoded, see encode_password in utils.sh).
+# Usage: validate_server_record <name> <username> <group> <info> <password>
+validate_server_record() {
+    if [[ -z "$1" ]]; then
+        ui_err "Server name cannot be empty."
+        return 1
+    fi
+    if [[ "$5" == *$'\n'* || "$5" == *$'\r'* ]]; then
+        ui_err "Password cannot contain line breaks."
+        return 1
+    fi
+    validate_server_field "Name" "$1" false &&
+        validate_server_field "Username" "$2" false &&
+        validate_server_field "Group" "$3" &&
+        validate_server_field "Info" "$4"
+}
+
+# One row of a server table: <number> <record line> [last column]
+# The last column defaults to the record's info field.
+server_table_row() {
+    local num="$1" name ip user _pw port group info
+    IFS='|' read -r name ip user _pw port group info <<< "$2"
+    ui_row "$num" "$name" "$ip:${port:-22}" "$user" "$group" "${3-$info}"
+}
+
+# Print a numbered table of records: print_server_table <record line>...
+print_server_table() {
+    local -a rows=()
+    local i=0 line
+    for line in "$@"; do
+        i=$((i + 1))
+        rows+=("$(server_table_row "$i" "$line")")
+    done
+    ui_table "$(ui_row "#" "NAME" "ADDRESS" "USER" "GROUP" "INFO")" "${rows[@]}"
+}
+
+# Resolve the answer to a "which server?" prompt to a 0-based index.
+# Accepts a number (1..n) or a server name (exact, or case-insensitive if that
+# is unambiguous). Prints the index; returns 1 if nothing matches and 2 if a
+# name matches more than one server (possible in global search).
+# Usage: idx=$(resolve_server_choice "$answer" "${records[@]}")
+resolve_server_choice() {
+    local answer="$1"
+    shift
+    local -a recs=("$@")
+    local i name match=-1 count=0
+
+    [[ -z "$answer" ]] && return 1
+    if [[ "$answer" =~ ^[0-9]+$ ]]; then
+        if (( answer >= 1 && answer <= ${#recs[@]} )); then
+            echo $((answer - 1))
+            return 0
+        fi
+        return 1
+    fi
+
+    for i in "${!recs[@]}"; do
+        name="${recs[i]%%|*}"
+        if [[ "$name" == "$answer" ]]; then match=$i; count=$((count + 1)); fi
+    done
+    if (( count == 0 )); then
+        for i in "${!recs[@]}"; do
+            name="${recs[i]%%|*}"
+            if [[ "${name,,}" == "${answer,,}" ]]; then match=$i; count=$((count + 1)); fi
+        done
+    fi
+    (( count == 1 )) && { echo "$match"; return 0; }
+    (( count > 1 )) && return 2
+    return 1
+}
+
+# Explain why a server choice was rejected: <answer> <status> <count>
+_bad_server_choice() {
+    if [[ "$2" -eq 2 ]]; then
+        ui_err "'$1' matches more than one server"
+        ui_hint "Use the number instead"
+    else
+        ui_err "No server matches '$1'"
+        ui_hint "Enter a number from 1 to $3 or a server name"
+    fi
+}
+
+# Messages shared by the connection paths
+_ssh_missing_sshpass() {  # <port> <user> <ip>
+    ui_err "sshpass is required for password login"
+    ui_hint "Install it: sudo apt install sshpass  (or: sudo dnf install sshpass)"
+    ui_hint "Or connect manually: ssh -p $1 $2@$3"
+}
+
+_ssh_failed() {  # <name>
+    ui_err "SSH connection to '$1' failed"
+    ui_hint "Check that the host is reachable, sshd is running and no firewall blocks the port"
+}
+
 # Add a new server to the vault
 add_server() {
-    local box_width=62
-    local border
-    border=$(printf '═%.0s' $(seq 1 $box_width))
-
-    #
-    # ── Banner: Add New Server ─────────────────────────────────────────────────
-    #
-    local raw_title=" Add New Server"
-    local emoji="🔧"
-    local title_text="$emoji$raw_title"
-    # count non-ASCII (emoji) chars for proper centering
-    local nonascii="${title_text//[ -~]/}"
-    local nonascii_count=${#nonascii}
-    local total_chars=${#title_text}
-    local display_len=$(( total_chars + nonascii_count ))
-    local pad_left=$(( (box_width - display_len) / 2 ))
-    local pad_right=$(( box_width - pad_left - display_len ))
-
-    echo -e "\n${CYAN}╔${border}╗${NC}"
-    printf "${CYAN}║%*s${GREEN}%s${CYAN}%*s║${NC}\n" \
-        $pad_left "" "$title_text" $pad_right ""
-    echo -e "${CYAN}╚${border}╝${NC}"
-
-    #
-    # ── Prompt for server details ───────────────────────────────────────────────
-    #
-    echo -e "\n${YELLOW}📝 Enter Server Details:${NC}"
-    printf "${BLUE}Name:${NC} ";       read name
+    ui_section "Add server"
+    ui_label "Name"; read -r name
 
     # IP validation loop
     while true; do
-        printf "${BLUE}IP Address:${NC} "; read ip
+        ui_label "IP address"; read -r ip
         if [[ -z "$ip" ]]; then
-            echo -e "${RED}❌ IP address cannot be empty.${NC}"; continue
+            ui_err "IP address cannot be empty"; continue
         fi
         if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo -e "${RED}❌ Invalid IP format.${NC}"; continue
+            ui_err "Invalid IP address format (expected a.b.c.d)"; continue
         fi
         IFS='.' read -r -a parts <<< "$ip"
         local valid=true
@@ -51,29 +174,30 @@ add_server() {
                 valid=false; break
             fi
         done
-        $valid || { echo -e "${RED}❌ IP parts must be between 0 and 255.${NC}"; continue; }
+        $valid || { ui_err "Each IP part must be between 0 and 255"; continue; }
         break
     done
 
-    printf "${BLUE}Username [root]:${NC} "; read username
+    ui_label "Username" "root"; read -r username
     username="${username:-root}"
 
     # Port validation loop
     while true; do
-        printf "${BLUE}Port [22]:${NC} "; read port
+        ui_label "Port" "22"; read -r port
         port="${port:-22}"
         if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-            echo -e "${RED}❌ Port must be 1–65535.${NC}"; continue
+            ui_err "Port must be between 1 and 65535"; continue
         fi
         break
     done
 
-    printf "${BLUE}Group:${NC} ";       read group
-    printf "${BLUE}Info:${NC} ";        read additional_info
+    ui_label "Group"; read -r group
+    ui_label "Info"; read -r additional_info
+    ui_label "Password (hidden)"; read -rs password; echo
 
-    # Password (masked)
-    echo -e "\n${YELLOW}🔑 Authentication:${NC}"
-    printf "${BLUE}Password:${NC} ";    read -s password; echo
+    if ! validate_server_record "$name" "$username" "$group" "$additional_info" "$password"; then
+        return 1
+    fi
 
     #
     # ── Prevent duplicates ─────────────────────────────────────────────────────
@@ -84,18 +208,17 @@ add_server() {
             IFS='|' read -r existing_name existing_ip existing_user existing_pass existing_port existing_group existing_info <<< "$line"
 
             if [[ "$existing_ip" == "$ip" ]]; then
-                echo -e "\n${YELLOW}⚠ A server with IP ${existing_ip} already exists in the vault:${NC}"
-                echo -e "   ${BLUE}Name:${NC}    ${existing_name}"
-                echo -e "   ${BLUE}IP:${NC}      ${existing_ip}"
-                echo -e "   ${BLUE}User:${NC}    ${existing_user}"
-                echo -e "   ${BLUE}Port:${NC}    ${existing_port}"
-                [[ -n "$existing_group" ]] && echo -e "   ${BLUE}Group:${NC}   ${existing_group}"
-                [[ -n "$existing_info"  ]] && echo -e "   ${BLUE}Info:${NC}    ${existing_info}"
+                echo
+                ui_err "A server with IP ${existing_ip} already exists:"
+                ui_kv "Name" "$existing_name" 8
+                ui_kv "Address" "$existing_user@$existing_ip:$existing_port" 8
+                [[ -n "$existing_group" ]] && ui_kv "Group" "$existing_group" 8
+                [[ -n "$existing_info"  ]] && ui_kv "Info" "$existing_info" 8
                 return 1
             fi
 
             if [[ "$existing_name" == "$name" ]]; then
-                echo -e "${YELLOW}⚠ A server named '${existing_name}' already exists with IP ${existing_ip}.${NC}"
+                ui_err "A server named '${existing_name}' already exists (${existing_ip})"
                 return 1
             fi
         done < "$tmp_servers_file"
@@ -104,239 +227,37 @@ add_server() {
     #
     # ── Append to vault and show success ────────────────────────────────────────
     #
-    echo "$name|$ip|$username|$password|$port|$group|$additional_info" >> "$tmp_servers_file"
+    echo "$name|$ip|$username|$(encode_password "$password")|$port|$group|$additional_info" >> "$tmp_servers_file"
 
-    # Success banner
-    local raw_success="✅ Success!"
-    local title_s="$raw_success"
-    nonascii="${title_s//[ -~]/}"
-    nonascii_count=${#nonascii}
-    total_chars=${#title_s}
-    display_len=$(( total_chars + nonascii_count ))
-    pad_left=$(( (box_width - display_len) / 2 ))
-    pad_right=$(( box_width - pad_left - display_len ))
-
-    echo -e "\n${GREEN}╔${border}╗${NC}"
-    printf "${GREEN}║%*s${CYAN}%s${GREEN}%*s║${NC}\n" \
-        $pad_left "" "$title_s" $pad_right ""
-    echo -e "${GREEN}╚${border}╝${NC}"
-
-    # Final confirmation
-    echo -e "\n${GREEN}🎉 Server '$name' added successfully!${NC}"
-    echo -e "${CYAN}📊 Server Details:${NC}"
-    echo -e "   ${BLUE}Name:${NC}     $name"
-    echo -e "   ${BLUE}IP:${NC}       $ip"
-    echo -e "   ${BLUE}Username:${NC} $username"
-    echo -e "   ${BLUE}Port:${NC}     $port"
-    [[ -n "$group"            ]] && echo -e "   ${BLUE}Group:${NC}    $group"
-    [[ -n "$additional_info"  ]] && echo -e "   ${BLUE}Info:${NC}     $additional_info"
+    echo
+    ui_ok "Server '$name' added ($username@$ip:$port)"
 
     log_event "SERVER_ADDED" "Server added: $name ($ip)" "$name|$ip"
     STATS[vault_operations]=$(( STATS[vault_operations] + 1 ))
 
-    echo -e "\n${YELLOW}💡 Tip: Use 'List Servers' to view all servers in the vault.${NC}"
     return 0
 }
 
 # List servers in vault
 list_servers() {
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
-        echo -e "\n${YELLOW}No servers found in vault.${NC}"
-        echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+        echo
+        ui_info "No servers in vault '$current_vault_name'."
+        ui_hint "Press 2 to add a server"
         return 0
     fi
 
-    echo -e "\n${GREEN}=== Server Inventory ===${NC}"
-    
-    # Get terminal width for responsive design
-    local term_width=$(tput cols 2>/dev/null || echo 120)
-    
-    # Initialize minimum column widths (for headers)
-    local name_w=4     # "Name"
-    local ip_w=10      # "IP Address"
-    local user_w=8     # "User"
-    local port_w=4     # "Port"
-    local group_w=5    # "Group"
-    local info_w=4     # "Info"
-    
-    # First pass: scan all content to determine optimal column widths
+    local -a records=()
+    local line
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
-        IFS='|' read -ra fields <<< "$line"
-        local name="${fields[0]:-}"
-        local ip="${fields[1]:-}"
-        local username="${fields[2]:-}"
-        local port="${fields[4]:-22}"
-        local group="${fields[5]:-}"
-        local info="${fields[6]:-}"
-        
-        # Calculate required widths
-        [[ ${#name} -gt $name_w ]] && name_w=${#name}
-        [[ ${#ip} -gt $ip_w ]] && ip_w=${#ip}
-        [[ ${#username} -gt $user_w ]] && user_w=${#username}
-        [[ ${#port} -gt $port_w ]] && port_w=${#port}
-        [[ ${#group} -gt $group_w ]] && group_w=${#group}
-        [[ ${#info} -gt $info_w ]] && info_w=${#info}
+        records+=("$line")
     done < "$tmp_servers_file"
-    
-    # Calculate total width needed and adjust if necessary
-    local border_padding=7  # Account for | characters: │ │ │ │ │ │ │
-    local total_content_width=$((name_w + ip_w + user_w + port_w + group_w + info_w))
-    local total_table_width=$((total_content_width + border_padding))
-    
-    # If table is too wide for terminal, prioritize columns and adjust
-    if [[ $total_table_width -gt $term_width ]]; then
-        local available_width=$((term_width - border_padding))
-        local excess=$((total_content_width - available_width))
-        
-        # Set maximum reasonable limits for each column
-        local max_name_w=20
-        local max_ip_w=15
-        local max_user_w=15
-        local max_port_w=6
-        local max_group_w=15
-        local max_info_w=50
-        
-        # Apply limits and recalculate
-        [[ $name_w -gt $max_name_w ]] && name_w=$max_name_w
-        [[ $ip_w -gt $max_ip_w ]] && ip_w=$max_ip_w
-        [[ $user_w -gt $max_user_w ]] && user_w=$max_user_w
-        [[ $port_w -gt $max_port_w ]] && port_w=$max_port_w
-        [[ $group_w -gt $max_group_w ]] && group_w=$max_group_w
-        [[ $info_w -gt $max_info_w ]] && info_w=$max_info_w
-        
-        # Recalculate and adjust info column if still too wide
-        total_content_width=$((name_w + ip_w + user_w + port_w + group_w + info_w))
-        if [[ $((total_content_width + border_padding)) -gt $term_width ]]; then
-            local fixed_width=$((name_w + ip_w + user_w + port_w + group_w))
-            info_w=$((term_width - border_padding - fixed_width))
-            [[ $info_w -lt 10 ]] && info_w=10
-        fi
-    fi
-    
-    local server_count=0
-    
-    # Count servers
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -z "$line" || "$line" =~ ^# ]] && continue
-        ((server_count++))
-    done < "$tmp_servers_file"
-    
-    echo -e "${BLUE}Total Servers: ${GREEN}$server_count${NC}\n"
 
-    # Build table with optimized Info width
-    printf "${CYAN}┌"
-    printf '%0.s─' $(seq 1 $name_w); printf "┬"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┬"
-    printf '%0.s─' $(seq 1 $user_w); printf "┬"
-    printf '%0.s─' $(seq 1 $port_w); printf "┬"
-    printf '%0.s─' $(seq 1 $group_w); printf "┬"
-    printf '%0.s─' $(seq 1 $info_w); printf "┐${NC}\n"
-    
-    # Header row
-    printf "${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${NC}\n" \
-        $name_w "Name" \
-        $ip_w "IP Address" \
-        $user_w "User" \
-        $port_w "Port" \
-        $group_w "Group" \
-        $info_w "Info"
-    
-    # Header separator
-    printf "${CYAN}├"
-    printf '%0.s─' $(seq 1 $name_w); printf "┼"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┼"
-    printf '%0.s─' $(seq 1 $user_w); printf "┼"
-    printf '%0.s─' $(seq 1 $port_w); printf "┼"
-    printf '%0.s─' $(seq 1 $group_w); printf "┼"
-    printf '%0.s─' $(seq 1 $info_w); printf "┤${NC}\n"
-    
-    # Data rows
-    local row_count=0
-    local any_truncated=false
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -z "$line" || "$line" =~ ^# ]] && continue
-        IFS='|' read -ra fields <<< "$line"
-        
-        local name="${fields[0]:-}"
-        local ip="${fields[1]:-}"
-        local username="${fields[2]:-}"
-        local port="${fields[4]:-22}"
-        local group="${fields[5]:-}"
-        local info="${fields[6]:-}"
-        
-        # Apply truncation only if content exceeds calculated width
-        local display_name="$name"
-        local display_ip="$ip"
-        local display_user="$username"
-        local display_port="$port"
-        local display_group="$group"
-        local display_info="$info"
-        
-        # Truncate only if necessary
-        if [[ ${#display_name} -gt $name_w ]]; then
-            display_name="${display_name:0:$((name_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_ip} -gt $ip_w ]]; then
-            display_ip="${display_ip:0:$((ip_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_user} -gt $user_w ]]; then
-            display_user="${display_user:0:$((user_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_port} -gt $port_w ]]; then
-            display_port="${display_port:0:$port_w}"
-        fi
-        if [[ ${#display_group} -gt $group_w ]]; then
-            display_group="${display_group:0:$((group_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_info} -gt $info_w ]]; then
-            display_info="${display_info:0:$((info_w-3))}..."
-            any_truncated=true
-        fi
-        
-        # Print row with alternating colors
-        if ((row_count % 2 == 0)); then
-            printf "${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${NC}\n" \
-                $name_w "$display_name" \
-                $ip_w "$display_ip" \
-                $user_w "$display_user" \
-                $port_w "$display_port" \
-                $group_w "$display_group" \
-                $info_w "$display_info"
-        else
-            printf "${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${NC}\n" \
-                $name_w "$display_name" \
-                $ip_w "$display_ip" \
-                $user_w "$display_user" \
-                $port_w "$display_port" \
-                $group_w "$display_group" \
-                $info_w "$display_info"
-        fi
-        ((row_count++))
-    done < "$tmp_servers_file"
-    
-    # Bottom border
-    printf "${CYAN}└"
-    printf '%0.s─' $(seq 1 $name_w); printf "┴"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┴"
-    printf '%0.s─' $(seq 1 $user_w); printf "┴"
-    printf '%0.s─' $(seq 1 $port_w); printf "┴"
-    printf '%0.s─' $(seq 1 $group_w); printf "┴"
-    printf '%0.s─' $(seq 1 $info_w); printf "┘${NC}\n"
-
-    echo -e "\n${YELLOW}Tips:${NC}"
-    echo "• Press '1' to connect to a server"
-    echo "• Press '6' to search for servers"
-    echo "• Press '2' to add a new server"
-    
-    # Show note about truncated content only if actually truncated
-    if [[ "$any_truncated" == "true" ]]; then
-        echo -e "${YELLOW}💡 Some Info content is truncated. Use 'Modify Server' to view full details.${NC}"
-    fi
+    echo
+    print_server_table "${records[@]}"
+    echo
+    ui_info "${#records[@]} server(s) in vault '$current_vault_name'"
 }
 
 # Search servers in current vault
@@ -348,20 +269,20 @@ search_servers() {
         search_term="$SEARCH_TERM_CLI"
     fi
 
-    echo -e "\n${BLUE}=== Search Servers ===${NC}"
+    ui_section "Search vault '$current_vault_name'"
 
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
-        echo -e "${YELLOW}No servers found in vault.${NC}"
-        echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+        ui_info "No servers in this vault."
+        ui_hint "Press 2 to add a server"
         return 0
     fi
 
     if [[ "$no_prompt" == false ]]; then
-        read -p "Enter search term: " search_term
+        ui_ask "Search for"; read -r search_term
     fi
 
     if [[ -z "$search_term" ]]; then
-        echo -e "${RED}Search term cannot be empty.${NC}"
+        ui_err "Search term cannot be empty"
         return 1
     fi
 
@@ -392,205 +313,31 @@ search_servers() {
     done < "$tmp_servers_file"
     set -e
 
-    # Get terminal width for responsive design
-    local term_width=$(tput cols 2>/dev/null || echo 120)
-    
-    # Initialize minimum column widths (for headers)
-    local num_w=1      # "#"
-    local name_w=4     # "Name"
-    local ip_w=10      # "IP Address"
-    local user_w=8     # "Username"
-    local port_w=4     # "Port"
-    local group_w=5    # "Group"
-    local info_w=4     # "Info"
-    
-    # First pass: scan all found content to determine optimal column widths
-    for ((i=0; i<${#found_servers[@]}; i++)); do
-        server_data="${found_servers[$i]}"
-        IFS='|' read -r name ip username password port group additional_info <<< "$server_data"
-        
-        # Calculate required widths
-        local num_len=${#found_count}
-        [[ $((num_len + 1)) -gt $num_w ]] && num_w=$((num_len + 1))
-        [[ ${#name} -gt $name_w ]] && name_w=${#name}
-        [[ ${#ip} -gt $ip_w ]] && ip_w=${#ip}
-        [[ ${#username} -gt $user_w ]] && user_w=${#username}
-        [[ ${#port} -gt $port_w ]] && port_w=${#port}
-        [[ ${#group} -gt $group_w ]] && group_w=${#group}
-        [[ ${#additional_info} -gt $info_w ]] && info_w=${#additional_info}
-    done
-    
-    # Calculate total width needed and adjust if necessary
-    local border_padding=8  # Account for | characters: │ │ │ │ │ │ │ │
-    local total_content_width=$((num_w + name_w + ip_w + user_w + port_w + group_w + info_w))
-    local total_table_width=$((total_content_width + border_padding))
-    
-    # If table is too wide for terminal, prioritize columns and adjust
-    if [[ $total_table_width -gt $term_width ]]; then
-        local available_width=$((term_width - border_padding))
-        local excess=$((total_content_width - available_width))
-        
-        # Set maximum reasonable limits for each column
-        local max_name_w=20
-        local max_ip_w=15
-        local max_user_w=15
-        local max_port_w=6
-        local max_group_w=15
-        local max_info_w=50
-        
-        # Apply limits and recalculate
-        [[ $name_w -gt $max_name_w ]] && name_w=$max_name_w
-        [[ $ip_w -gt $max_ip_w ]] && ip_w=$max_ip_w
-        [[ $user_w -gt $max_user_w ]] && user_w=$max_user_w
-        [[ $port_w -gt $max_port_w ]] && port_w=$max_port_w
-        [[ $group_w -gt $max_group_w ]] && group_w=$max_group_w
-        [[ $info_w -gt $max_info_w ]] && info_w=$max_info_w
-        
-        # Recalculate and adjust info column if still too wide
-        total_content_width=$((num_w + name_w + ip_w + user_w + port_w + group_w + info_w))
-        if [[ $((total_content_width + border_padding)) -gt $term_width ]]; then
-            local fixed_width=$((num_w + name_w + ip_w + user_w + port_w + group_w))
-            info_w=$((term_width - border_padding - fixed_width))
-            [[ $info_w -lt 10 ]] && info_w=10
-        fi
-    fi
-
-    # Build table header with dynamic widths
-    printf "${CYAN}┌"
-    printf '%0.s─' $(seq 1 $num_w); printf "┬"
-    printf '%0.s─' $(seq 1 $name_w); printf "┬"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┬"
-    printf '%0.s─' $(seq 1 $user_w); printf "┬"
-    printf '%0.s─' $(seq 1 $port_w); printf "┬"
-    printf '%0.s─' $(seq 1 $group_w); printf "┬"
-    printf '%0.s─' $(seq 1 $info_w); printf "┐${NC}\n"
-    
-    # Header row
-    printf "${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${NC}\n" \
-        $num_w "#" \
-        $name_w "Name" \
-        $ip_w "IP Address" \
-        $user_w "Username" \
-        $port_w "Port" \
-        $group_w "Group" \
-        $info_w "Info"
-    
-    # Header separator
-    printf "${CYAN}├"
-    printf '%0.s─' $(seq 1 $num_w); printf "┼"
-    printf '%0.s─' $(seq 1 $name_w); printf "┼"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┼"
-    printf '%0.s─' $(seq 1 $user_w); printf "┼"
-    printf '%0.s─' $(seq 1 $port_w); printf "┼"
-    printf '%0.s─' $(seq 1 $group_w); printf "┼"
-    printf '%0.s─' $(seq 1 $info_w); printf "┤${NC}\n"
-
+    echo
     if [[ $found_count -eq 0 ]]; then
-        # Bottom border for no results
-        printf "${CYAN}└"
-        printf '%0.s─' $(seq 1 $num_w); printf "┴"
-        printf '%0.s─' $(seq 1 $name_w); printf "┴"
-        printf '%0.s─' $(seq 1 $ip_w); printf "┴"
-        printf '%0.s─' $(seq 1 $user_w); printf "┴"
-        printf '%0.s─' $(seq 1 $port_w); printf "┴"
-        printf '%0.s─' $(seq 1 $group_w); printf "┴"
-        printf '%0.s─' $(seq 1 $info_w); printf "┘${NC}\n"
-        echo -e "\n${YELLOW}No servers found matching '$search_term'.${NC}"
-        echo -e "${YELLOW}💡 Try a different search term or check spelling.${NC}"
+        ui_info "No servers match '$search_term'."
+        ui_hint "Search looks at name, IP address and username"
         return 0
     else
-        # Display server data with dynamic widths
-        local any_truncated=false
-        for ((i=0; i<${#found_servers[@]}; i++)); do
-            server_data="${found_servers[$i]}"
-            IFS='|' read -r name ip username password port group additional_info <<< "$server_data"
-            
-            # Apply truncation only if content exceeds calculated width
-            local display_name="$name"
-            local display_ip="$ip"
-            local display_user="$username"
-            local display_port="$port"
-            local display_group="$group"
-            local display_info="$additional_info"
-            
-            # Truncate only if necessary
-            if [[ ${#display_name} -gt $name_w ]]; then
-                display_name="${display_name:0:$((name_w-3))}..."
-                any_truncated=true
-            fi
-            if [[ ${#display_ip} -gt $ip_w ]]; then
-                display_ip="${display_ip:0:$((ip_w-3))}..."
-                any_truncated=true
-            fi
-            if [[ ${#display_user} -gt $user_w ]]; then
-                display_user="${display_user:0:$((user_w-3))}..."
-                any_truncated=true
-            fi
-            if [[ ${#display_port} -gt $port_w ]]; then
-                display_port="${display_port:0:$port_w}"
-            fi
-            if [[ ${#display_group} -gt $group_w ]]; then
-                display_group="${display_group:0:$((group_w-3))}..."
-                any_truncated=true
-            fi
-            if [[ ${#display_info} -gt $info_w ]]; then
-                display_info="${display_info:0:$((info_w-3))}..."
-                any_truncated=true
-            fi
-            
-            # Display in table format with alternating colors
-            if ((i % 2 == 0)); then
-                printf "${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${NC}\n" \
-                    $num_w "$((i + 1))" \
-                    $name_w "$display_name" \
-                    $ip_w "$display_ip" \
-                    $user_w "$display_user" \
-                    $port_w "$display_port" \
-                    $group_w "$display_group" \
-                    $info_w "$display_info"
-            else
-                printf "${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${NC}\n" \
-                    $num_w "$((i + 1))" \
-                    $name_w "$display_name" \
-                    $ip_w "$display_ip" \
-                    $user_w "$display_user" \
-                    $port_w "$display_port" \
-                    $group_w "$display_group" \
-                    $info_w "$display_info"
-            fi
-        done
-        
-        # Bottom border
-        printf "${CYAN}└"
-        printf '%0.s─' $(seq 1 $num_w); printf "┴"
-        printf '%0.s─' $(seq 1 $name_w); printf "┴"
-        printf '%0.s─' $(seq 1 $ip_w); printf "┴"
-        printf '%0.s─' $(seq 1 $user_w); printf "┴"
-        printf '%0.s─' $(seq 1 $port_w); printf "┴"
-        printf '%0.s─' $(seq 1 $group_w); printf "┴"
-        printf '%0.s─' $(seq 1 $info_w); printf "┘${NC}\n"
-        echo -e "\n${GREEN}Found:${NC} $found_count server(s)"
-        
-        # Show truncation message only if actually truncated
-        if [[ "$any_truncated" == "true" ]]; then
-            echo -e "${YELLOW}💡 Some content is truncated due to terminal width constraints.${NC}"
-        fi
-        
+        print_server_table "${found_servers[@]}"
+        echo
+        ui_info "$found_count server(s) match '$search_term'"
+
         # If called with --no-prompt (command line), show server selection
         if [[ "$no_prompt" == true ]]; then
-            echo -e "\n${YELLOW}💡 Select a server number to connect:${NC}"
-            read -p "Enter server number: " server_num
-            if ! [[ "$server_num" =~ ^[0-9]+$ ]] || ((server_num < 1)) || ((server_num > found_count)); then
-                echo -e "\n${RED}Invalid selection.${NC}"
+            echo
+            ui_ask "Connect to (# or name)"; read -r server_num
+            local selected_index rc=0
+            selected_index=$(resolve_server_choice "$server_num" "${found_servers[@]}") || rc=$?
+            if (( rc != 0 )); then
+                _bad_server_choice "$server_num" "$rc" "$found_count"
                 return 1
             fi
-            
-            local selected_index=$((server_num-1))
+
             local selected_server="${found_servers[$selected_index]}"
             IFS='|' read -r name ip username password port group additional_info <<< "$selected_server"
             
-            echo -e "\n${CYAN}Connecting...${NC}"
-            echo -e "\n${BLUE}Connecting to ${GREEN}$name${BLUE} (${GREEN}$ip${BLUE})...${NC}"
+            ui_step "Connecting to $name ($username@$ip:$port)"
             
             # Update statistics
             STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
@@ -600,42 +347,30 @@ search_servers() {
             
             # Check if sshpass is available
             if ! command -v sshpass >/dev/null 2>&1; then
-                echo -e "\n${RED}Error: 'sshpass' is required for automatic password authentication${NC}"
-                echo -e "${YELLOW}Please install sshpass:${NC}"
-                echo -e "  Ubuntu/Debian: sudo apt-get install sshpass"
-                echo -e "  CentOS/RHEL: sudo yum install sshpass"
-                echo -e "  Or connect manually using: ssh -p $port $username@$ip"
+                _ssh_missing_sshpass "$port" "$username" "$ip"
                 STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
                 log_event "CONNECTION_FAILED" "sshpass not available for $name ($ip)" "$name|$ip"
                 return 1
             fi
             
             # Attempt SSH connection with stored password
-            if sshpass -p "$password" ssh -p "$port" -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" -o StrictHostKeyChecking=no "$username@$ip"; then
-                echo -e "\n${GREEN}Connection Successful${NC}"
+            if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
+                ui_ok "Session with '$name' closed"
                 STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
                 log_event "CONNECTION_SUCCESS" "Successfully connected to $name ($ip) via per-vault search" "$name|$ip"
             else
-                echo -e "\n${RED}SSH connection to $name failed.${NC}"
-                echo -e "${YELLOW}Possible reasons:${NC}"
-                echo -e "  - Server is not accessible"
-                echo -e "  - SSH service is not running"
-                echo -e "  - Firewall blocking connection"
+                _ssh_failed "$name"
                 STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
                 log_event "CONNECTION_FAILED" "SSH connection failed for $name ($ip) via per-vault search" "$name|$ip"
                 return 1
             fi
             
             # Exit script after SSH connection ends
-            echo -e "\n${BLUE}SSH session ended. Exiting SSH Vault Manager.${NC}"
+            :
             cleanup
             exit 0
         else
-            # Interactive mode - show tips
-            echo -e "\n${YELLOW}Tips:${NC}"
-            echo "• Press '1' to connect to a server"
-            echo "• Press '5' to view all servers"
-            echo "• Press '2' to add a new server"
+            ui_hint "Press 1 to connect to a server"
         fi
     fi
 
@@ -646,266 +381,202 @@ search_servers() {
 
 # Connect to server
 connect() {
-    echo -e "\n${BLUE}=== Connect to Server ===${NC}"
-    
+    ui_section "Connect"
+
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
-        echo -e "${YELLOW}No servers found in vault.${NC}"
+        ui_info "No servers in vault '$current_vault_name'."
+        ui_hint "Press 2 to add a server"
         return 0
     fi
-    
+
     # Show server list for selection
     local servers=()
-    local i=1
-    echo -e "${CYAN}Available servers:${NC}"
+    local line
     while IFS= read -r line; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
-        IFS='|' read -r name ip username password port group additional_info <<< "$line"
-        echo "  $i. $name ($ip)"
         servers+=("$line")
-        ((i++))
     done < "$tmp_servers_file"
-    
-    read -p "Enter server number: " server_num
-    if ! [[ "$server_num" =~ ^[0-9]+$ ]] || ((server_num < 1)) || ((server_num > ${#servers[@]})); then
-        echo -e "${RED}Invalid selection.${NC}"
+
+    echo
+    print_server_table "${servers[@]}"
+    echo
+    ui_ask "Connect to (# or name)"; read -r server_num
+    local selected_index rc=0
+    selected_index=$(resolve_server_choice "$server_num" "${servers[@]}") || rc=$?
+    if (( rc != 0 )); then
+        _bad_server_choice "$server_num" "$rc" "${#servers[@]}"
         return 1
     fi
-    
-    local selected_server="${servers[$((server_num-1))]}"
+
+    local selected_server="${servers[$selected_index]}"
     IFS='|' read -r name ip username password port group additional_info <<< "$selected_server"
-    
-    echo -e "\n${GREEN}Connecting to $name ($ip)...${NC}"
-    
+
+    ui_step "Connecting to $name ($username@$ip:$port)"
+
     # Update statistics
     STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
-    
+
     # Log connection attempt
     log_event "CONNECTION_ATTEMPT" "Attempting connection to $name ($ip)" "$name|$ip"
-    
+
     # Test connectivity first
     if ! secure_network_operation "test_connectivity" "$ip" "$port" "${CONFIG[CONNECTION_TIMEOUT]}"; then
-        echo -e "${RED}Failed to connect to $ip:$port. Check network connectivity.${NC}"
+        ui_err "Cannot reach $ip:$port"
+        ui_hint "Check the network connection and that the port is open"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
         log_event "CONNECTION_FAILED" "Network connectivity failed for $name ($ip)" "$name|$ip"
         return 1
     fi
-    
+
     # Check if sshpass is available
     if ! command -v sshpass >/dev/null 2>&1; then
-        echo -e "${RED}Error: 'sshpass' is required for automatic password authentication${NC}"
-        echo -e "${YELLOW}Please install sshpass:${NC}"
-        echo -e "  Ubuntu/Debian: sudo apt-get install sshpass"
-        echo -e "  CentOS/RHEL: sudo yum install sshpass"
-        echo -e "  Or connect manually using: ssh -p $port $username@$ip"
+        _ssh_missing_sshpass "$port" "$username" "$ip"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
         log_event "CONNECTION_FAILED" "sshpass not available for $name ($ip)" "$name|$ip"
         return 1
     fi
-    
+
     # Attempt SSH connection with stored password
-    if sshpass -p "$password" ssh -p "$port" -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" -o StrictHostKeyChecking=no "$username@$ip"; then
-        echo -e "${GREEN}Connection to $name completed successfully.${NC}"
+    if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
+        ui_ok "Session with '$name' closed"
         STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
         log_event "CONNECTION_SUCCESS" "Successfully connected to $name ($ip)" "$name|$ip"
     else
-        echo -e "${RED}SSH connection to $name failed.${NC}"
-        echo -e "${YELLOW}Possible reasons:${NC}"
-        echo -e "  - Server is not accessible"
-        echo -e "  - SSH service is not running"
-        echo -e "  - Firewall blocking connection"
+        _ssh_failed "$name"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
         log_event "CONNECTION_FAILED" "SSH connection failed for $name ($ip)" "$name|$ip"
         return 1
     fi
-    
+
     # Exit script after SSH connection ends
-    echo -e "${BLUE}SSH session ended. Exiting SSH Vault Manager.${NC}"
     cleanup
     exit 0
 }
 
+# Print a log line coloured by its status
+_print_log_line() {
+    local line="$1" color=""
+    case "$line" in
+        *SUCCESS*|*"[INFO]"*)      color="$GREEN" ;;
+        *FAILED*|*"[CRITICAL]"*)   color="$RED" ;;
+        *"[WARNING]"*|*"[ERROR]"*) color="$YELLOW" ;;
+        *CONNECTION*)              color="" ;;
+        *)                         color="$DIM" ;;
+    esac
+    printf '  %s%s%s\n' "$color" "$line" "${color:+$NC}"
+}
+
 # View connection logs
 view_logs() {
-    echo -e "\n${BLUE}=== Connection Logs & Statistics ===${NC}"
-    
+    ui_section "Connection log (last 20 entries)"
+
     if [[ -f "$log_file" ]]; then
-        echo -e "${CYAN}Recent connection logs:${NC}"
-        tail -n 20 "$log_file" | while IFS= read -r line; do
-            if [[ "$line" == *"CONNECTION"* ]]; then
-                if [[ "$line" == *"SUCCESS"* ]]; then
-                    echo -e "${GREEN}$line${NC}"
-                elif [[ "$line" == *"FAILED"* ]]; then
-                    echo -e "${RED}$line${NC}"
-                else
-                    echo -e "${YELLOW}$line${NC}"
-                fi
-            else
-                echo "$line"
-            fi
-        done
+        local line
+        while IFS= read -r line; do
+            _print_log_line "$line"
+        done < <(tail -n 20 "$log_file")
     else
-        echo -e "${YELLOW}No log file found.${NC}"
+        ui_info "No log file yet."
     fi
-    
+
     # Show current session statistics
     show_statistics
-    
+
     return 0
 }
 
 # View security logs
 view_security_logs() {
-    local security_log="$base_vault_dir/.security.log"
-    
+    local security_log="$base_vault_dir/logs/.security.log"
+
     if [[ ! -f "$security_log" ]]; then
-        echo -e "${YELLOW}No security logs found.${NC}"
+        ui_info "No security log yet."
         return 0
     fi
-    
-    echo -e "\n${BLUE}=== Security Logs ===${NC}"
-    echo -e "${CYAN}Recent security events:${NC}"
-    
-    # Show last 20 security events with color coding
-    tail -n 20 "$security_log" | while IFS= read -r line; do
-        if [[ "$line" == *"[CRITICAL]"* ]]; then
-            echo -e "${RED}$line${NC}"
-        elif [[ "$line" == *"[WARNING]"* ]]; then
-            echo -e "${YELLOW}$line${NC}"
-        elif [[ "$line" == *"[ERROR]"* ]]; then
-            echo -e "${MAGENTA}$line${NC}"
-        elif [[ "$line" == *"[INFO]"* ]]; then
-            echo -e "${GREEN}$line${NC}"
-        else
-            echo "$line"
-        fi
-    done
-    
-    # Show security statistics
-    echo -e "\n${CYAN}Security Statistics:${NC}"
-    local total_events=0
-    local critical_events=0
-    local warning_events=0
-    local error_events=0
-    
-    # Safely get counts with proper error handling
-    if [[ -f "$security_log" ]]; then
-        total_events=$(wc -l < "$security_log" 2>/dev/null | tr -d ' ' || echo "0")
-        critical_events=$(grep -c "\[CRITICAL\]" "$security_log" 2>/dev/null | tr -d ' ' || echo "0")
-        warning_events=$(grep -c "\[WARNING\]" "$security_log" 2>/dev/null | tr -d ' ' || echo "0")
-        error_events=$(grep -c "\[ERROR\]" "$security_log" 2>/dev/null | tr -d ' ' || echo "0")
-    fi
-    
-    # Ensure all values are numeric
-    total_events=${total_events:-0}
-    critical_events=${critical_events:-0}
-    warning_events=${warning_events:-0}
-    error_events=${error_events:-0}
-    
-    echo -e "  Total Events: $total_events"
-    echo -e "  Critical: ${RED}$critical_events${NC}"
-    echo -e "  Warnings: ${YELLOW}$warning_events${NC}"
-    echo -e "  Errors: ${MAGENTA}$error_events${NC}"
-    
-    if [[ $critical_events -gt 0 ]]; then
-        echo -e "\n${RED}⚠️  CRITICAL SECURITY EVENTS DETECTED!${NC}"
-        echo -e "Please review the security log for details."
+
+    ui_section "Security log (last 20 events)"
+    local line
+    while IFS= read -r line; do
+        _print_log_line "$line"
+    done < <(tail -n 20 "$security_log")
+
+    local total_events critical_events warning_events error_events
+    total_events=$(wc -l < "$security_log" 2>/dev/null | tr -d ' ')
+    critical_events=$(grep -c "\[CRITICAL\]" "$security_log" 2>/dev/null) || critical_events=0
+    warning_events=$(grep -c "\[WARNING\]" "$security_log" 2>/dev/null) || warning_events=0
+    error_events=$(grep -c "\[ERROR\]" "$security_log" 2>/dev/null) || error_events=0
+
+    ui_section "Security summary"
+    ui_kv "Events" "${total_events:-0}" 10
+    ui_kv "Critical" "${critical_events:-0}" 10
+    ui_kv "Warnings" "${warning_events:-0}" 10
+    ui_kv "Errors" "${error_events:-0}" 10
+
+    if [[ ${critical_events:-0} -gt 0 ]]; then
+        echo
+        ui_err "Critical security events found"
+        ui_hint "Review $security_log"
     fi
 }
 
 # Remove server from vault
 remove_server() {
-    # ── Setup box dimensions to match your table (interior width = 81 chars)
-    local box_width=81
-    local box_border
-    box_border=$(printf '═%.0s' $(seq 1 $box_width))
+    ui_section "Remove server"
 
-    # ── Banner: Remove Server
-    echo -e "\n${CYAN}╔${box_border}╗${NC}"
-    local title_text="🗑  Remove Server"
-    local text_len=${#title_text}
-    local pad_left=$(( (box_width - text_len) / 2 ))
-    printf "${CYAN}║%*s${RED}%s${NC}%*s${CYAN}║${NC}\n" \
-        $pad_left "" "$title_text" $(( box_width - pad_left - text_len )) ""
-    echo -e "${CYAN}╚${box_border}╝${NC}"
-
-    # ── No‐servers guard
+    # ── No-servers guard
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
-        echo -e "\n${YELLOW}No servers found in vault.${NC}"
-        echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+        ui_info "No servers in vault '$current_vault_name'."
+        ui_hint "Press 2 to add a server"
         return 0
     fi
 
     # ── Backup current vault
     local backup_file="$vault/${CONFIG[BACKUP_PREFIX]}_$(date +%Y%m%d_%H%M%S).enc"
-    echo -e "\n${BLUE}📦 Creating backup before removal...${NC}"
     if encrypt_vault "$tmp_servers_file" "$backup_file"; then
-        echo -e "${GREEN}✅ Backup created: $(basename "$backup_file")${NC}"
+        ui_ok "Backup written: $(basename "$backup_file")"
         log_event "BACKUP_CREATED" "Backup created before server removal: $backup_file"
     else
-        echo -e "${RED}❌ Failed to create backup. Aborting removal.${NC}"
+        ui_err "Could not create a backup, nothing was removed"
         return 1
     fi
 
     # ── Load & display all servers
-    local server_count=0
-    local servers=() server_names=() server_ips=() server_users=() server_ports=() server_groups=()
+    local servers=() line
     while IFS= read -r line; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
-        IFS='|' read -r name ip username password port group <<< "$line"
         servers+=("$line")
-        server_names+=("$name")
-        server_ips+=("$ip")
-        server_users+=("$username")
-        server_ports+=("$port")
-        server_groups+=("$group")
-        ((server_count++))
     done < "$tmp_servers_file"
+    local server_count=${#servers[@]}
 
-    echo -e "\n${YELLOW}📋 Available servers:${NC}"
-    echo -e "${CYAN}┌─────┬─────────────────┬───────────────────┬──────────────┬───────┬──────────────┐${NC}"
-    printf "${CYAN}│ ${GREEN}%3s${CYAN} │ ${GREEN}%-15s${CYAN} │ ${GREEN}%-17s${CYAN} │ ${GREEN}%-12s${CYAN} │ ${GREEN}%5s${CYAN} │ ${GREEN}%-12s${CYAN} │${NC}\n" \
-        "#" "Name" "IP Address" "Username" "Port" "Group"
-    echo -e "${CYAN}├─────┼─────────────────┼───────────────────┼──────────────┼───────┼──────────────┤${NC}"
-    for i in "${!servers[@]}"; do
-        printf "${CYAN}│ ${CYAN}%3s${CYAN} │ ${CYAN}%-15s${CYAN} │ ${CYAN}%-17s${CYAN} │ ${CYAN}%-12s${CYAN} │ ${CYAN}%5s${CYAN} │ ${CYAN}%-12s${CYAN} │${NC}\n" \
-            $((i+1)) "${server_names[i]:0:15}" "${server_ips[i]:0:17}" "${server_users[i]:0:12}" "${server_ports[i]:0:5}" "${server_groups[i]:0:12}"
-    done
-    echo -e "${CYAN}└─────┴─────────────────┴───────────────────┴──────────────┴───────┴──────────────┘${NC}"
-    echo -e "\n${BLUE}Total servers: ${GREEN}${server_count}${NC}"
+    echo
+    print_server_table "${servers[@]}"
+    echo
 
     # ── Prompt for which to remove
-    read -p "Enter server number to remove (or 'c' to cancel): " selection
+    ui_ask "Remove (# or name, c to cancel)"; read -r selection
     if [[ "$selection" =~ ^[cC]$ ]]; then
-        echo -e "${BLUE}Operation cancelled.${NC}"
+        ui_info "Cancelled."
         return 0
     fi
-    if ! [[ "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > server_count )); then
-        echo -e "${RED}❌ Invalid selection. Please enter a number between 1 and ${server_count}.${NC}"
+    local sel_idx rc=0
+    sel_idx=$(resolve_server_choice "$selection" "${servers[@]}") || rc=$?
+    if (( rc != 0 )); then
+        _bad_server_choice "$selection" "$rc" "$server_count"
         return 1
     fi
-
-    local sel_idx=$((selection - 1))
+    selection=$((sel_idx + 1))   # line number used below
     IFS='|' read -r selected_name selected_ip selected_user _ selected_port selected_group <<< "${servers[$sel_idx]}"
 
-    # ── Banner: Confirm Removal
-    echo -e "\n${RED}╔${box_border}╗${NC}"
-    local confirm_text="⚠  CONFIRM REMOVAL"
-    local confirm_len=${#confirm_text}
-    local confirm_pad=$(( (box_width - confirm_len) / 2 ))
-    printf "${RED}║%*s${YELLOW}%s${NC}%*s${RED}║${NC}\n" \
-        $confirm_pad "" "$confirm_text" $(( box_width - confirm_pad - confirm_len )) ""
-    echo -e "${RED}╚${box_border}╝${NC}"
-
-    echo -e "\n${YELLOW}You are about to remove:${NC}"
-    echo -e "   ${BLUE}Name:${NC} ${selected_name}"
-    echo -e "   ${BLUE}IP:${NC} ${selected_ip}"
-    echo -e "   ${BLUE}Username:${NC} ${selected_user}"
-    echo -e "   ${BLUE}Port:${NC} ${selected_port}"
-    [[ -n "${selected_group}" ]] && echo -e "   ${BLUE}Group:${NC} ${selected_group}"
-    echo -e "\n${RED}This action cannot be undone!${NC}"
-    read -p "To confirm removal, type the exact server name: " confirmation
+    # ── Confirm
+    echo
+    ui_warn "This permanently removes:"
+    ui_kv "Name" "$selected_name" 8
+    ui_kv "Address" "$selected_user@$selected_ip:$selected_port" 8
+    [[ -n "${selected_group}" ]] && ui_kv "Group" "$selected_group" 8
+    echo
+    ui_ask "Type the name to confirm"; read -r confirmation
     if [[ "$confirmation" != "$selected_name" ]]; then
-        echo -e "${BLUE}Operation cancelled.${NC}"
+        ui_info "Cancelled."
         return 0
     fi
 
@@ -923,293 +594,86 @@ remove_server() {
     mv "$new_tmp_file" "$tmp_servers_file"
     chmod 600 "$tmp_servers_file"
 
-    # ── Banner: Success
-    echo -e "\n${GREEN}╔${box_border}╗${NC}"
-    local success_text="✅ SUCCESS!"
-    local success_len=${#success_text}
-    local success_pad=$(( (box_width - success_len) / 2 ))
-    printf "${GREEN}║%*s${CYAN}%s${NC}%*s${GREEN}║${NC}\n" \
-        $success_pad "" "$success_text" $(( box_width - success_pad - success_len )) ""
-    echo -e "${GREEN}╚${box_border}╝${NC}"
-
-    echo -e "\n${GREEN}🎉 Server '${selected_name}' removed successfully!${NC}"
-    echo -e "${CYAN}📊 Removed Details:${NC}"
-    echo -e "   ${BLUE}Name:${NC} ${selected_name}"
-    echo -e "   ${BLUE}IP:${NC} ${selected_ip}"
-    echo -e "   ${BLUE}Username:${NC} ${selected_user}"
-    echo -e "   ${BLUE}Port:${NC} ${selected_port}"
-    [[ -n "${selected_group}" ]] && echo -e "   ${BLUE}Group:${NC} ${selected_group}"
-
-    # ── Final housekeeping
-    echo -e "\n${YELLOW}💾 Backup saved as: $(basename "$backup_file")${NC}"
+    ui_ok "Server '${selected_name}' removed"
     log_event "SERVER_REMOVED" "Server removed: $selected_name ($selected_ip)" "$selected_name|$selected_ip"
     STATS[vault_operations]=$(( STATS[vault_operations] + 1 ))
-    echo -e "\n${YELLOW}💡 Tip: Use 'List Servers' to view remaining servers in the vault.${NC}"
 
+    return 0
+}
+
+# Print one "old -> new" line of the modify summary (uses caller's $changes)
+_show_change() {  # <label> <old> <new>
+    if [[ "$2" != "$3" ]]; then
+        ui_kv "$1" "${2:-(empty)} -> ${3:-(empty)}" 10
+        changes=$((changes + 1))
+    fi
     return 0
 }
 
 # Modify server in vault
 modify_server() {
-    local box_width=64
-    local border=$(printf '═%.0s' $(seq 1 $box_width))
-    echo -e "\n${CYAN}╔${border}╗${NC}"
-    
-    # Title with emoji - account for emoji display width
-    local title_text="Modify Server"
-    local emoji="🔧"
-    # Text length + 1 space + 2 (emoji display width)
-    local visual_len=$((${#title_text} + 1 + 2))
-    local padding=$(( (box_width - visual_len) / 2 ))
-    
-    printf "${CYAN}║%*s${BLUE}%s %s${CYAN}%*s║${NC}\n" \
-        $padding "" \
-        "$emoji" "$title_text" \
-        $((box_width - visual_len - padding)) ""
-    
-    echo -e "${CYAN}╚${border}╝${NC}"
+    ui_section "Modify server"
 
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
-        echo -e "\n${YELLOW}No servers found in vault.${NC}"
-        echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+        ui_info "No servers in vault '$current_vault_name'."
+        ui_hint "Press 2 to add a server"
         return 0
     fi
 
     # Create backup before modification
     local backup_file="$vault/${CONFIG[BACKUP_PREFIX]}_$(date +%Y%m%d_%H%M%S).enc"
-    echo -e "\n${BLUE}📦 Creating backup before modification...${NC}"
-    
     if encrypt_vault "$tmp_servers_file" "$backup_file"; then
-        echo -e "${GREEN}✅ Backup created: $(basename "$backup_file")${NC}"
+        ui_ok "Backup written: $(basename "$backup_file")"
         log_event "BACKUP_CREATED" "Backup created before server modification: $backup_file"
     else
-        echo -e "${RED}❌ Failed to create backup. Aborting modification.${NC}"
+        ui_err "Could not create a backup, nothing was changed"
         return 1
     fi
 
-    # Count and display servers with fully dynamic table formatting
-    local server_count=0
-    local servers=()
-    local server_names=()
-    local server_ips=()
-    local server_users=()
-    local server_ports=()
-    local server_groups=()
-    local server_passwords=()
-    local server_infos=()
-
-    echo -e "\n${YELLOW}📋 Available servers:${NC}"
-    
-    # Get terminal width for responsive design
-    local term_width=$(tput cols 2>/dev/null || echo 120)
-    
-    # Initialize minimum column widths (for headers)
-    local num_w=1      # "#"
-    local name_w=4     # "Name"
-    local ip_w=10      # "IP Address"
-    local user_w=8     # "Username"
-    local port_w=4     # "Port"
-    local group_w=5    # "Group"
-    local info_w=4     # "Info"
-    
-    # First pass: scan all content to determine optimal column widths
+    # Load servers
+    local servers=() server_names=() server_ips=() server_users=() server_ports=()
+    local server_groups=() server_passwords=() server_infos=()
+    local line name ip username password port group additional_info
     while IFS= read -r line; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
         IFS='|' read -r name ip username password port group additional_info <<< "$line"
-        
-        # Store server data
         servers+=("$line")
         server_names+=("$name")
         server_ips+=("$ip")
         server_users+=("$username")
         server_ports+=("$port")
         server_groups+=("$group")
-        server_passwords+=("$password")
+        server_passwords+=("$(decode_password "$password")")
         server_infos+=("$additional_info")
-        
-        # Calculate required widths
-        local num_len=${#server_count}
-        [[ $((num_len + 1)) -gt $num_w ]] && num_w=$((num_len + 1))
-        [[ ${#name} -gt $name_w ]] && name_w=${#name}
-        [[ ${#ip} -gt $ip_w ]] && ip_w=${#ip}
-        [[ ${#username} -gt $user_w ]] && user_w=${#username}
-        [[ ${#port} -gt $port_w ]] && port_w=${#port}
-        [[ ${#group} -gt $group_w ]] && group_w=${#group}
-        [[ ${#additional_info} -gt $info_w ]] && info_w=${#additional_info}
-        
-        ((server_count++))
     done < "$tmp_servers_file"
-    
-    # Account for the final server number width
-    local final_num_len=${#server_count}
-    [[ $final_num_len -gt $num_w ]] && num_w=$final_num_len
-    
-    # Calculate total width needed and adjust if necessary
-    local border_padding=8  # Account for | characters: │ │ │ │ │ │ │ │
-    local total_content_width=$((num_w + name_w + ip_w + user_w + port_w + group_w + info_w))
-    local total_table_width=$((total_content_width + border_padding))
-    
-    # If table is too wide for terminal, prioritize columns and adjust
-    if [[ $total_table_width -gt $term_width ]]; then
-        local available_width=$((term_width - border_padding))
-        local excess=$((total_content_width - available_width))
-        
-        # Set maximum reasonable limits for each column
-        local max_name_w=20
-        local max_ip_w=15
-        local max_user_w=15
-        local max_port_w=6
-        local max_group_w=15
-        local max_info_w=50
-        
-        # Apply limits and recalculate
-        [[ $name_w -gt $max_name_w ]] && name_w=$max_name_w
-        [[ $ip_w -gt $max_ip_w ]] && ip_w=$max_ip_w
-        [[ $user_w -gt $max_user_w ]] && user_w=$max_user_w
-        [[ $port_w -gt $max_port_w ]] && port_w=$max_port_w
-        [[ $group_w -gt $max_group_w ]] && group_w=$max_group_w
-        [[ $info_w -gt $max_info_w ]] && info_w=$max_info_w
-        
-        # Recalculate and adjust info column if still too wide
-        total_content_width=$((num_w + name_w + ip_w + user_w + port_w + group_w + info_w))
-        if [[ $((total_content_width + border_padding)) -gt $term_width ]]; then
-            local fixed_width=$((num_w + name_w + ip_w + user_w + port_w + group_w))
-            info_w=$((term_width - border_padding - fixed_width))
-            [[ $info_w -lt 10 ]] && info_w=10
-        fi
-    fi
-
-    # Build table header with dynamic widths
-    printf "${CYAN}┌"
-    printf '%0.s─' $(seq 1 $num_w); printf "┬"
-    printf '%0.s─' $(seq 1 $name_w); printf "┬"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┬"
-    printf '%0.s─' $(seq 1 $user_w); printf "┬"
-    printf '%0.s─' $(seq 1 $port_w); printf "┬"
-    printf '%0.s─' $(seq 1 $group_w); printf "┬"
-    printf '%0.s─' $(seq 1 $info_w); printf "┐${NC}\n"
-    
-    # Header row
-    printf "${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${YELLOW}%-*s${CYAN}│${NC}\n" \
-        $num_w "#" \
-        $name_w "Name" \
-        $ip_w "IP Address" \
-        $user_w "Username" \
-        $port_w "Port" \
-        $group_w "Group" \
-        $info_w "Info"
-    
-    # Header separator
-    printf "${CYAN}├"
-    printf '%0.s─' $(seq 1 $num_w); printf "┼"
-    printf '%0.s─' $(seq 1 $name_w); printf "┼"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┼"
-    printf '%0.s─' $(seq 1 $user_w); printf "┼"
-    printf '%0.s─' $(seq 1 $port_w); printf "┼"
-    printf '%0.s─' $(seq 1 $group_w); printf "┼"
-    printf '%0.s─' $(seq 1 $info_w); printf "┤${NC}\n"
-
-    # Display server data with dynamic widths
-    local any_truncated=false
-    for ((i=0; i<${#servers[@]}; i++)); do
-        local name="${server_names[$i]}"
-        local ip="${server_ips[$i]}"
-        local username="${server_users[$i]}"
-        local port="${server_ports[$i]}"
-        local group="${server_groups[$i]}"
-        local additional_info="${server_infos[$i]}"
-        
-        # Apply truncation only if content exceeds calculated width
-        local display_name="$name"
-        local display_ip="$ip"
-        local display_user="$username"
-        local display_port="$port"
-        local display_group="$group"
-        local display_info="$additional_info"
-        
-        # Truncate only if necessary
-        if [[ ${#display_name} -gt $name_w ]]; then
-            display_name="${display_name:0:$((name_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_ip} -gt $ip_w ]]; then
-            display_ip="${display_ip:0:$((ip_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_user} -gt $user_w ]]; then
-            display_user="${display_user:0:$((user_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_port} -gt $port_w ]]; then
-            display_port="${display_port:0:$port_w}"
-        fi
-        if [[ ${#display_group} -gt $group_w ]]; then
-            display_group="${display_group:0:$((group_w-3))}..."
-            any_truncated=true
-        fi
-        if [[ ${#display_info} -gt $info_w ]]; then
-            display_info="${display_info:0:$((info_w-3))}..."
-            any_truncated=true
-        fi
-        
-        # Display in table format with alternating colors
-        if ((i % 2 == 0)); then
-            printf "${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${GREEN}%-*s${CYAN}│${NC}\n" \
-                $num_w "$((i + 1))" \
-                $name_w "$display_name" \
-                $ip_w "$display_ip" \
-                $user_w "$display_user" \
-                $port_w "$display_port" \
-                $group_w "$display_group" \
-                $info_w "$display_info"
-        else
-            printf "${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${CYAN}%-*s${CYAN}│${NC}\n" \
-                $num_w "$((i + 1))" \
-                $name_w "$display_name" \
-                $ip_w "$display_ip" \
-                $user_w "$display_user" \
-                $port_w "$display_port" \
-                $group_w "$display_group" \
-                $info_w "$display_info"
-        fi
-    done
-
-    # Bottom border
-    printf "${CYAN}└"
-    printf '%0.s─' $(seq 1 $num_w); printf "┴"
-    printf '%0.s─' $(seq 1 $name_w); printf "┴"
-    printf '%0.s─' $(seq 1 $ip_w); printf "┴"
-    printf '%0.s─' $(seq 1 $user_w); printf "┴"
-    printf '%0.s─' $(seq 1 $port_w); printf "┴"
-    printf '%0.s─' $(seq 1 $group_w); printf "┴"
-    printf '%0.s─' $(seq 1 $info_w); printf "┘${NC}\n"
-
-    echo -e "\n${BLUE}Total servers: ${GREEN}$server_count${NC}"
+    local server_count=${#servers[@]}
 
     if [[ $server_count -eq 0 ]]; then
-        echo -e "\n${YELLOW}No servers to modify.${NC}"
+        ui_info "No servers to modify."
         return 0
     fi
 
-    # Show truncation message only if actually truncated
-    if [[ "$any_truncated" == "true" ]]; then
-        echo -e "${YELLOW}💡 Some content is truncated due to terminal width constraints.${NC}"
-    fi
+    echo
+    print_server_table "${servers[@]}"
+    echo
 
     # Get user selection
-    read -p "Enter server number to modify (or 'c' to cancel): " selection
+    ui_ask "Modify (# or name, c to cancel)"; read -r selection
 
     # Handle cancellation
     if [[ "$selection" =~ ^[cC]$ ]]; then
-        echo -e "\n${BLUE}Operation cancelled.${NC}"
+        ui_info "Cancelled."
         return 0
     fi
 
-    # Validate selection
-    if ! [[ "$selection" =~ ^[0-9]+$ ]] || ((selection < 1)) || ((selection > server_count)); then
-        echo -e "\n${RED}❌ Invalid selection. Please enter a number between 1 and $server_count.${NC}"
+    # Validate selection (number or name)
+    local sel_idx rc=0
+    sel_idx=$(resolve_server_choice "$selection" "${servers[@]}") || rc=$?
+    if (( rc != 0 )); then
+        _bad_server_choice "$selection" "$rc" "$server_count"
         return 1
     fi
+    selection=$((sel_idx + 1))   # line number used below
 
     # Get selected server details
     local selected_index=$((selection - 1))
@@ -1221,55 +685,32 @@ modify_server() {
     local current_password="${server_passwords[$selected_index]}"
     local current_info="${server_infos[$selected_index]}"
 
-    # Show current details
-    echo -e "\n${BLUE}╔${border}╗${NC}"
-    
-    # Current details title
-    local details_title="Current Details"
-    local details_emoji="📋"
-    local details_visual_len=$((${#details_title} + 1 + 2))
-    local details_padding=$(( (box_width - details_visual_len) / 2 ))
-    
-    printf "${BLUE}║%*s${YELLOW}%s %s${BLUE}%*s║${NC}\n" \
-        $details_padding "" \
-        "$details_emoji" "$details_title" \
-        $((box_width - details_visual_len - details_padding)) ""
-    
-    echo -e "${BLUE}╚${border}╝${NC}"
-    echo -e "\n${CYAN}Current server details:${NC}"
-    echo -e "   ${BLUE}Name:${NC} $current_name"
-    echo -e "   ${BLUE}IP:${NC} $current_ip"
-    echo -e "   ${BLUE}Username:${NC} $current_user"
-    echo -e "   ${BLUE}Port:${NC} $current_port"
-    [[ -n "$current_group" ]] && echo -e "   ${BLUE}Group:${NC} $current_group"
-    [[ -n "$current_info" ]] && echo -e "   ${BLUE}Info:${NC} $current_info"
-
-    echo -e "\n${YELLOW}📝 Enter new details (press Enter to keep current value):${NC}"
+    echo
+    ui_info "Editing '$current_name'. Press Enter to keep a value."
+    echo
 
     # Get new values with current values as defaults
-    printf "${BLUE}Name [$current_name]:${NC} "
-    read new_name
+    ui_label "Name" "$current_name"; read -r new_name
     new_name="${new_name:-$current_name}"
 
     # IP validation loop
     while true; do
-        printf "${BLUE}IP Address [$current_ip]:${NC} "
-        read new_ip
+        ui_label "IP address" "$current_ip"; read -r new_ip
         new_ip="${new_ip:-$current_ip}"
         
         if [[ -z "$new_ip" ]]; then
-            echo -e "${RED}❌ IP address cannot be empty.${NC}"
+            ui_err "IP address cannot be empty"
             continue
         fi
         if ! [[ "$new_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-            echo -e "${RED}❌ Invalid IP address format.${NC}"
+            ui_err "Invalid IP address format (expected a.b.c.d)"
             continue
         fi
         IFS='.' read -r -a ip_parts <<< "$new_ip"
         local valid_ip=true
         for part in "${ip_parts[@]}"; do
             if [[ $part -gt 255 ]]; then
-                echo -e "${RED}❌ Invalid IP address: octets must be 0-255.${NC}"
+                ui_err "Each IP part must be between 0 and 255"
                 valid_ip=false
                 break
             fi
@@ -1279,39 +720,36 @@ modify_server() {
         fi
     done
 
-    printf "${BLUE}Username [$current_user]:${NC} "
-    read new_username
+    ui_label "Username" "$current_user"; read -r new_username
     new_username="${new_username:-$current_user}"
 
     # Port validation loop
     while true; do
-        printf "${BLUE}Port [$current_port]:${NC} "
-        read new_port
+        ui_label "Port" "$current_port"; read -r new_port
         new_port="${new_port:-$current_port}"
         
         if ! [[ "$new_port" =~ ^[0-9]+$ ]] || [[ $new_port -lt 1 ]] || [[ $new_port -gt 65535 ]]; then
-            echo -e "${RED}❌ Invalid port number: must be 1-65535.${NC}"
+            ui_err "Port must be between 1 and 65535"
             continue
         fi
         break
     done
 
-    printf "${BLUE}Group [$current_group]:${NC} "
-    read new_group
+    ui_label "Group" "$current_group"; read -r new_group
     new_group="${new_group:-$current_group}"
 
-    printf "${BLUE}Info [$current_info]:${NC} "
-    read new_info
+    ui_label "Info" "$current_info"; read -r new_info
     new_info="${new_info:-$current_info}"
 
     # Password prompt (separate, masked)
-    echo -e "\n${YELLOW}🔑 Authentication:${NC}"
-    printf "${BLUE}Password (press Enter to keep current):${NC} "
-    read -s new_password
+    ui_label "Password (hidden)" "keep"; read -rs new_password
     echo
     new_password="${new_password:-$current_password}"
 
     # Validate remaining input
+    if ! validate_server_record "$new_name" "$new_username" "$new_group" "$new_info" "$new_password"; then
+        return 1
+    fi
     if ! validate_and_sanitize_server_input "$new_name" "$new_ip" "$new_port" "$new_username"; then
         return 1
     fi
@@ -1330,57 +768,34 @@ modify_server() {
             
             IFS='|' read -r existing_name existing_ip existing_user existing_pass existing_port existing_group existing_info <<< "$line"
             if [[ "$existing_name" == "$new_name" ]]; then
-                echo -e "\n${RED}❌ Server name '$new_name' already exists in the vault.${NC}"
+                ui_err "A server named '$new_name' already exists"
                 return 1
             fi
         done < "$tmp_servers_file"
     fi
 
     # Show summary of changes
-    echo -e "\n${BLUE}╔${border}╗${NC}"
-    
-    # Changes summary title
-    local changes_title="Changes Summary"
-    local changes_emoji="📊"
-    local changes_visual_len=$((${#changes_title} + 1 + 2))
-    local changes_padding=$(( (box_width - changes_visual_len) / 2 ))
-    
-    printf "${BLUE}║%*s${YELLOW}%s %s${BLUE}%*s║${NC}\n" \
-        $changes_padding "" \
-        "$changes_emoji" "$changes_title" \
-        $((box_width - changes_visual_len - changes_padding)) ""
-    
-    echo -e "${BLUE}╚${border}╝${NC}"
-    echo -e "\n${CYAN}Changes to be applied:${NC}"
-    
-    if [[ "$new_name" != "$current_name" ]]; then
-        echo -e "   ${BLUE}Name:${NC} $current_name → ${GREEN}$new_name${NC}"
-    fi
-    if [[ "$new_ip" != "$current_ip" ]]; then
-        echo -e "   ${BLUE}IP:${NC} $current_ip → ${GREEN}$new_ip${NC}"
-    fi
-    if [[ "$new_username" != "$current_user" ]]; then
-        echo -e "   ${BLUE}Username:${NC} $current_user → ${GREEN}$new_username${NC}"
-    fi
-    if [[ "$new_port" != "$current_port" ]]; then
-        echo -e "   ${BLUE}Port:${NC} $current_port → ${GREEN}$new_port${NC}"
-    fi
-    if [[ "$new_group" != "$current_group" ]]; then
-        echo -e "   ${BLUE}Group:${NC} $current_group → ${GREEN}$new_group${NC}"
-    fi
-    if [[ "$new_info" != "$current_info" ]]; then
-        echo -e "   ${BLUE}Info:${NC} $current_info → ${GREEN}$new_info${NC}"
-    fi
+    echo
+    local changes=0
+    ui_heading "  Changes"
+    _show_change "Name" "$current_name" "$new_name"
+    _show_change "IP" "$current_ip" "$new_ip"
+    _show_change "Username" "$current_user" "$new_username"
+    _show_change "Port" "$current_port" "$new_port"
+    _show_change "Group" "$current_group" "$new_group"
+    _show_change "Info" "$current_info" "$new_info"
     if [[ "$new_password" != "$current_password" ]]; then
-        echo -e "   ${BLUE}Password:${NC} [CHANGED]"
+        ui_kv "Password" "changed" 10
+        changes=$((changes + 1))
     fi
+    if (( changes == 0 )); then
+        ui_info "(no changes)"
+    fi
+    echo
 
-    # Confirm modification
-    echo -e "\n${YELLOW}⚠️  Confirm these changes?${NC}"
-    read -p "Type 'y', 'Y', or press Enter to confirm (or anything else to cancel): " confirmation
-
-    if [[ ! "$confirmation" =~ ^[yY]?$ ]]; then
-        echo -e "\n${BLUE}Operation cancelled.${NC}"
+    # Confirm modification (Enter confirms, as before)
+    if ! ui_confirm "Apply these changes?" y; then
+        ui_info "Cancelled."
         return 0
     fi
 
@@ -1395,7 +810,7 @@ modify_server() {
         
         # Replace the line to be modified
         if [[ $line_number -eq $selection ]]; then
-            echo "$new_name|$new_ip|$new_username|$new_password|$new_port|$new_group|$new_info" >> "$new_tmp_file"
+            echo "$new_name|$new_ip|$new_username|$(encode_password "$new_password")|$new_port|$new_group|$new_info" >> "$new_tmp_file"
         else
             # Write all other lines unchanged
             echo "$line" >> "$new_tmp_file"
@@ -1406,36 +821,11 @@ modify_server() {
     mv "$new_tmp_file" "$tmp_servers_file"
     chmod 600 "$tmp_servers_file"
 
-    # Success message
-    # Use dynamic box width and centering
-    local success_title="SUCCESS!"
-    local success_emoji="✅"
-    local success_visual_len=$((${#success_title} + 1 + 2))
-    local success_box_width=$((success_visual_len + 8))
-    [[ $success_box_width -lt $min_box_width ]] && success_box_width=$min_box_width
-    [[ $success_box_width -gt $max_box_width ]] && success_box_width=$max_box_width
-    local success_border=$(printf '═%.0s' $(seq 1 $success_box_width))
-    local success_padding=$(( (success_box_width - success_visual_len) / 2 ))
-    echo -e "\n${GREEN}╔${success_border}╗${NC}"
-    printf "${GREEN}║%*s${CYAN}%s %s${GREEN}%*s║${NC}\n" \
-        $success_padding "" \
-        "$success_emoji" "$success_title" \
-        $((success_box_width - success_visual_len - success_padding)) ""
-    echo -e "${GREEN}╚${success_border}╝${NC}"
-    echo -e "\n${GREEN}🎉 Server '$new_name' modified successfully!${NC}"
-    echo -e "${CYAN}📊 Updated Details:${NC}"
-    echo -e "   ${BLUE}Name:${NC} $new_name"
-    echo -e "   ${BLUE}IP:${NC} $new_ip"
-    echo -e "   ${BLUE}Username:${NC} $new_username"
-    echo -e "   ${BLUE}Port:${NC} $new_port"
-    [[ -n "$new_group" ]] && echo -e "   ${BLUE}Group:${NC} $new_group"
-    [[ -n "$new_info" ]] && echo -e "   ${BLUE}Info:${NC} $new_info"
-    echo -e "\n${YELLOW}💾 Backup saved as: $(basename "$backup_file")${NC}"
+    ui_ok "Server '$new_name' updated"
 
     # Log the modification
     log_event "SERVER_MODIFIED" "Server modified: $current_name → $new_name ($new_ip)" "$new_name|$new_ip"
     STATS[vault_operations]=$((${STATS[vault_operations]} + 1))
 
-    echo -e "\n${YELLOW}💡 Tip: Use 'List Servers' to view all servers in the vault.${NC}"
     return 0
 }

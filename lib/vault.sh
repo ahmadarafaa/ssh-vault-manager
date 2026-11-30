@@ -10,12 +10,12 @@
 init_vault_system() {
     # Create base directories
     if ! secure_directory_operation "create" "$base_vault_dir"; then
-        echo -e "${RED}Failed to create secure base directory.${NC}"
+        ui_err "Failed to create secure base directory."
         return 1
     fi
     
     if ! secure_directory_operation "create" "$vaults_dir"; then
-        echo -e "${RED}Failed to create secure vaults directory.${NC}"
+        ui_err "Failed to create secure vaults directory."
         return 1
     fi
     
@@ -27,7 +27,7 @@ init_vault_system() {
         
         # Verify file integrity
         if ! verify_file_ownership "$vault_registry" || ! verify_file_permissions "$vault_registry"; then
-            echo -e "${RED}Failed to create secure vault registry.${NC}"
+            ui_err "Failed to create secure vault registry."
             return 1
         fi
     fi
@@ -80,6 +80,16 @@ register_existing_vaults() {
     done
 }
 
+# One line of a vault list: <number> <name> <detail>
+# The current vault is marked with "*" (like `git branch`).
+_vault_line() {
+    local marker=" "
+    if [[ "$2" == "$current_vault_name" ]]; then
+        marker="${GREEN}*${NC}"
+    fi
+    printf '  %s %3s  %-20s  %s%s%s\n' "$marker" "$1" "$2" "$DIM" "$3" "$NC"
+}
+
 # Load configuration file
 load_config() {
     if [[ -f "$config_file" ]]; then
@@ -100,7 +110,7 @@ load_config() {
 # Save default configuration
 save_default_config() {
     if [[ ! -f "$config_file" ]]; then
-        cat > "$config_file" << 'EOF'
+        cat > "$config_file" << EOF
 # SVM Configuration File
 PBKDF2_ITERATIONS=600000
 CIPHER=aes-256-cbc
@@ -121,10 +131,10 @@ EOF
 
 # List all available vaults
 list_vaults() {
-    echo -e "\n${BLUE}=== Available Vaults ===${NC}"
+    ui_section "Vaults"
     
     if [[ ! -d "$vaults_dir" ]]; then
-        echo -e "${YELLOW}No vaults directory found. Use 'Create New Vault' to get started.${NC}"
+        ui_info "No vaults directory found. Use 'Create New Vault' to get started."
         return 1
     fi
     
@@ -197,60 +207,45 @@ list_vaults() {
             fi
             
             # Show vault info
-            printf "  %d. \033[0;35m%-20s\033[0m" "$vault_num" "$vault_name"
-            
-            if [[ "$status" == "Active" ]]; then
-                printf " \033[0;32m[Active]\033[0m"
-                printf " \033[0;36m(%d servers)\033[0m" "$server_count"
-            elif [[ "$status" == "Encrypted" ]]; then
-                printf " \033[0;93m[Encrypted]\033[0m"
-                printf " \033[0;90m(~%d servers)\033[0m" "$server_count"
-            elif [[ "$status" == "Unknown" ]]; then
-                printf " \033[0;90m[Unknown]\033[0m"
-                printf " \033[0;90m(~%d servers)\033[0m" "$server_count"
-            else
-                printf " \033[0;33m[Empty]\033[0m"
-                printf " \033[0;37m(0 servers)\033[0m"
-            fi
-            
-            # Show if it's the current vault
-            if [[ "$vault_name" == "$current_vault_name" ]]; then
-                printf " \033[0;34m← Current\033[0m"
-            fi
-            
-            echo
+            local detail
+            case "$status" in
+                Active)            detail="$server_count server(s)" ;;
+                Encrypted|Unknown) detail="~$server_count server(s), not decrypted" ;;
+                *)                 detail="empty" ;;
+            esac
+            _vault_line "$vault_num" "$vault_name" "$detail"
             ((vault_count++))
             ((vault_num++))
         fi
     done
     
     if [[ $vault_count -eq 0 ]]; then
-        echo -e "${YELLOW}No vaults found. Use 'Create New Vault' to get started.${NC}"
+        ui_info "No vaults found. Use 'Create New Vault' to get started."
         return 1
     fi
     
-    echo -e "\n${CYAN}Total vaults: $vault_count${NC}"
+    echo; ui_info "$vault_count vault(s), * = current"
     return 0
 }
 
 # Create new vault
 create_vault() {
-    echo -e "\n${BLUE}=== Create New Vault ===${NC}"
-    read -p "Enter vault name: " vault_name
+    ui_section "Create vault"
+    ui_ask "Vault name"; read -r vault_name
     
     if [[ -z "$vault_name" ]]; then
-        echo -e "${RED}Vault name cannot be empty.${NC}"
+        ui_err "Vault name cannot be empty."
         return 1
     fi
     
     if [[ "$vault_name" =~ [^a-zA-Z0-9_-] ]]; then
-        echo -e "${RED}Vault name can only contain letters, numbers, underscores, and hyphens.${NC}"
+        ui_err "Vault name can only contain letters, numbers, underscores, and hyphens."
         return 1
     fi
     
     local vault_path="$vaults_dir/$vault_name"
     if [[ -d "$vault_path" ]]; then
-        echo -e "${RED}Vault '$vault_name' already exists.${NC}"
+        ui_err "Vault '$vault_name' already exists."
         return 1
     fi
     
@@ -272,7 +267,7 @@ create_vault() {
     save_default_config
     
     # Create empty vault using master passphrase
-    echo -e "${BLUE}Creating encrypted vault '$vault_name' with master passphrase...${NC}"
+    ui_info "Creating encrypted vault '$vault_name' with master passphrase..."
     
     # Use master passphrase for vault encryption
     passphrase="$master_passphrase"
@@ -284,11 +279,11 @@ create_vault() {
     
     # Encrypt and save the empty vault
     if encrypt_vault "$tmp_servers_file" "$servers_file"; then
-        echo -e "${GREEN}Vault '$vault_name' created successfully and set as active.${NC}"
+        ui_ok "Vault '$vault_name' created successfully and set as active."
         log_event "VAULT_CREATED" "New vault created: $vault_name"
         return 0
     else
-        echo -e "${RED}Failed to create vault.${NC}"
+        ui_err "Failed to create vault."
         # Cleanup on failure
         rm -rf "$vault_path"
         sed -i "/^$vault_name|/d" "$base_vault_dir/.vault_registry" 2>/dev/null
@@ -301,7 +296,7 @@ create_vault() {
 
 # Select vault
 select_vault() {
-    echo -e "\n${BLUE}=== Select Vault ===${NC}"
+    ui_section "Select vault"
     
     local vault_list=()
     local vault_paths=()
@@ -350,15 +345,8 @@ select_vault() {
             fi
 
             # Show vault info with server count and current vault indicator
-            printf "  %d. \033[0;35m%-20s\033[0m \033[0;36m(%d servers)\033[0m" "$i" "$vault_name" "$server_count"
+            _vault_line "$i" "$vault_name" "$server_count server(s)"
 
-            # Show if it's the current vault
-            if [[ "$vault_name" == "$current_vault_name" ]]; then
-                printf " \033[0;34m← Current\033[0m"
-            fi
-            
-            echo
-            
             vault_list+=("$vault_name")
             vault_paths+=("$vault_path")
             ((i++))
@@ -366,13 +354,14 @@ select_vault() {
     done
     
     if [[ ${#vault_list[@]} -eq 0 ]]; then
-        echo -e "${YELLOW}No vaults found. Create your first vault first.${NC}"
+        ui_info "No vaults found. Create your first vault first."
         return 1
     fi
     
-    read -p "Enter vault number: " vault_num
+    echo
+    ui_ask "Vault #"; read -r vault_num
     if ! [[ "$vault_num" =~ ^[0-9]+$ ]] || ((vault_num < 1)) || ((vault_num > ${#vault_list[@]})); then
-        echo -e "${RED}Invalid selection.${NC}"
+        ui_err "Invalid selection."
         return 1
     fi
     
@@ -385,7 +374,7 @@ select_vault() {
     echo "$selected_vault_name" > "$base_vault_dir/.current_vault"
     init_file_paths
     
-    echo -e "${GREEN}Vault '$selected_vault_name' selected successfully.${NC}"
+    ui_ok "Vault '$selected_vault_name' selected successfully."
     log_event "VAULT_SELECTED" "Vault selected: $selected_vault_name"
     
     return 0
@@ -393,7 +382,7 @@ select_vault() {
 
 # Delete vault
 delete_vault() {
-    echo -e "\n${BLUE}=== Delete Vault ===${NC}"
+    ui_section "Delete vault"
     
     local vault_list=()
     local vault_paths=()
@@ -404,15 +393,8 @@ delete_vault() {
             local vault_name=$(basename "$vault_path")
             
             # Show vault info with indicator for current vault
-            printf "  %d. \033[0;35m%-20s\033[0m" "$i" "$vault_name"
-            
-            # Show if it's the current vault
-            if [[ "$vault_name" == "$current_vault_name" ]]; then
-                printf " \033[0;34m← Current\033[0m"
-            fi
-            
-            echo
-            
+            _vault_line "$i" "$vault_name" ""
+
             vault_list+=("$vault_name")
             vault_paths+=("$vault_path")
             ((i++))
@@ -420,7 +402,7 @@ delete_vault() {
     done
     
     if [[ ${#vault_list[@]} -eq 0 ]]; then
-        echo -e "${YELLOW}No vaults found to delete.${NC}"
+        ui_info "No vaults found to delete."
         return 1
     fi
     
@@ -439,8 +421,9 @@ delete_vault() {
     
     while [[ $vault_num_attempts -lt $max_vault_num_attempts ]]; do
         # Use a more robust read command that handles signals better
-        if ! read -p "Enter vault number to delete (attempt $((vault_num_attempts + 1))/$max_vault_num_attempts): " vault_num; then
-            echo -e "\n${YELLOW}Input cancelled. Returning to vault management menu.${NC}"
+        echo
+        if ! read -r -p "  Vault # to delete ($((vault_num_attempts + 1))/$max_vault_num_attempts): " vault_num; then
+            ui_info "Input cancelled. Returning to vault management menu."
             # Restore original error handling
             [[ "$original_e" == "true" ]] && set -e
             return 0
@@ -452,9 +435,9 @@ delete_vault() {
         else
             ((vault_num_attempts++))
             if [[ $vault_num_attempts -lt $max_vault_num_attempts ]]; then
-                echo -e "${RED}Invalid selection. Please try again.${NC}"
+                ui_err "Invalid selection. Please try again."
             else
-                echo -e "${YELLOW}Maximum attempts reached. Returning to vault management menu.${NC}"
+                ui_warn "Maximum attempts reached. Returning to vault management menu."
                 # Restore original error handling
                 [[ "$original_e" == "true" ]] && set -e
                 return 0
@@ -472,7 +455,7 @@ delete_vault() {
     local vault_to_delete="${vault_list[$((vault_num-1))]}"
     local vault_to_delete_path="${vault_paths[$((vault_num-1))]}"
     
-    echo -e "${YELLOW}Warning: This will permanently delete vault '$vault_to_delete' and all its data.${NC}"
+    ui_warn "This permanently deletes vault '$vault_to_delete' and all its data."
     
     local attempts=0
     local max_attempts=3
@@ -487,8 +470,8 @@ delete_vault() {
     
     while [[ $attempts -lt $max_attempts ]]; do
         # Use a more robust read command that handles signals better
-        if ! read -p "Are you sure? Type the vault name '$vault_to_delete' to confirm (attempt $((attempts + 1))/$max_attempts): " confirmation; then
-            echo -e "\n${YELLOW}Input cancelled. Deletion cancelled.${NC}"
+        if ! read -r -p "  Type '$vault_to_delete' to confirm ($((attempts + 1))/$max_attempts): " confirmation; then
+            ui_info "Input cancelled. Deletion cancelled."
             # Restore original error handling
             [[ "$original_e_confirmation" == "true" ]] && set -e
             return 0
@@ -500,9 +483,9 @@ delete_vault() {
         else
             ((attempts++))
             if [[ $attempts -lt $max_attempts ]]; then
-                echo -e "${RED}Incorrect vault name. Please try again.${NC}"
+                ui_err "Incorrect vault name. Please try again."
             else
-                echo -e "${YELLOW}Maximum attempts reached. Deletion cancelled.${NC}"
+                ui_info "Maximum attempts reached. Deletion cancelled."
                 # Restore original error handling
                 [[ "$original_e_confirmation" == "true" ]] && set -e
                 return 0
@@ -515,9 +498,9 @@ delete_vault() {
     
     # Check if confirmation was successful
     if [[ "$confirmation_successful" == "true" ]]; then
-        echo -e "${GREEN}Confirmation successful. Proceeding with deletion...${NC}"
+        ui_ok "Confirmation successful. Proceeding with deletion..."
     else
-        echo -e "${YELLOW}Deletion cancelled.${NC}"
+        ui_info "Deletion cancelled."
         return 0
     fi
     
@@ -526,7 +509,7 @@ delete_vault() {
     local vault_servers_file="$vault_to_delete_path/${CONFIG[VAULT_NAME]}"
     if [[ -f "$vault_servers_file" ]]; then
         cp "$vault_servers_file" "$backup_file"
-        echo -e "${YELLOW}Backup created: $backup_file${NC}"
+        ui_ok "Backup created: $backup_file"
     fi
     
     # Remove from registry
@@ -543,32 +526,28 @@ delete_vault() {
         servers_file=""
         config_file=""
         log_file=""
-        echo -e "${YELLOW}Current vault was deleted. Please select a new vault.${NC}"
+        ui_warn "Current vault was deleted. Please select a new vault."
     fi
     
-    echo -e "${GREEN}Vault '$vault_to_delete' deleted successfully.${NC}"
+    ui_ok "Vault '$vault_to_delete' deleted successfully."
     log_event "VAULT_DELETED" "Vault deleted: $vault_to_delete"
     
     # Ask user if they want to return to menu or exit
-    echo -e "\n${CYAN}=== Post-Deletion Options ===${NC}"
-    echo -e "${YELLOW}Vault deletion completed successfully.${NC}"
     echo
-    echo "1. Return to Vault Management Menu"
-    echo "2. Exit SSH Vault Manager"
+    ui_menu_row 1 "Back to vault management"   2 "Quit"
     echo
-    read -p "Enter your choice (1 or 2): " post_delete_choice
-    
+    ui_ask "Choice" "1"; read -r post_delete_choice
+    post_delete_choice="${post_delete_choice:-1}"
+
     case $post_delete_choice in
         1)
-            echo -e "${BLUE}Returning to vault management menu...${NC}"
             return 0
             ;;
         2)
-            echo -e "${BLUE}Exiting SSH Vault Manager...${NC}"
             cleanup
             ;;
         *)
-            echo -e "${YELLOW}Invalid choice. Returning to vault management menu...${NC}"
+            ui_err "Unknown choice, returning to vault management"
             return 0
             ;;
     esac
@@ -576,28 +555,28 @@ delete_vault() {
 
 # Rename vault
 rename_vault() {
-    echo -e "\n${BLUE}=== Rename Vault ===${NC}"
+    ui_section "Rename vault"
     
     if [[ -z "$current_vault_name" ]]; then
-        echo -e "${RED}No vault selected. Please select a vault first.${NC}"
+        ui_err "No vault selected. Please select a vault first."
         return 1
     fi
     
-    read -p "Enter new vault name: " new_vault_name
+    ui_ask "New name"; read -r new_vault_name
     
     if [[ -z "$new_vault_name" ]]; then
-        echo -e "${RED}Vault name cannot be empty.${NC}"
+        ui_err "Vault name cannot be empty."
         return 1
     fi
     
     if [[ "$new_vault_name" =~ [^a-zA-Z0-9_-] ]]; then
-        echo -e "${RED}Vault name can only contain letters, numbers, underscores, and hyphens.${NC}"
+        ui_err "Vault name can only contain letters, numbers, underscores, and hyphens."
         return 1
     fi
     
     local new_vault_path="$vaults_dir/$new_vault_name"
     if [[ -d "$new_vault_path" ]]; then
-        echo -e "${RED}Vault '$new_vault_name' already exists.${NC}"
+        ui_err "Vault '$new_vault_name' already exists."
         return 1
     fi
     
@@ -613,7 +592,7 @@ rename_vault() {
     echo "$new_vault_name" > "$base_vault_dir/.current_vault"
     init_file_paths
     
-    echo -e "${GREEN}Vault renamed from '$current_vault_name' to '$new_vault_name' successfully.${NC}"
+    ui_ok "Vault renamed from '$current_vault_name' to '$new_vault_name' successfully."
     log_event "VAULT_RENAMED" "Vault renamed: $current_vault_name -> $new_vault_name"
     
     return 0
@@ -621,11 +600,11 @@ rename_vault() {
 
 # Show vault information
 show_vault_info() {
-    echo -e "\n${BLUE}=== Vault Information ===${NC}"
+    ui_section "Vault information"
 
     # List all vaults and prompt for selection
     if [[ ! -d "$vaults_dir" ]]; then
-        echo -e "${YELLOW}No vaults directory found. Use 'Create New Vault' to get started.${NC}"
+        ui_info "No vaults directory found. Use 'Create New Vault' to get started."
         return 1
     fi
 
@@ -637,13 +616,13 @@ show_vault_info() {
             local vault_name=$(basename "$vault_path")
             vault_list+=("$vault_name")
             vault_paths+=("$vault_path")
-            echo "  $i. $vault_name"
+            _vault_line "$i" "$vault_name" ""
             ((i++))
         fi
     done
 
     if [[ ${#vault_list[@]} -eq 0 ]]; then
-        echo -e "${YELLOW}No vaults found. Use 'Create New Vault' to get started.${NC}"
+        ui_info "No vaults found. Use 'Create New Vault' to get started."
         return 1
     fi
 
@@ -652,11 +631,12 @@ show_vault_info() {
     if [[ ${#vault_list[@]} -eq 1 ]]; then
         selected_vault_name="${vault_list[0]}"
         selected_vault_path="${vault_paths[0]}"
-        echo -e "${YELLOW}Only one vault found. Showing info for: $selected_vault_name${NC}"
+        ui_info "Only one vault found. Showing info for: $selected_vault_name"
     else
-        read -p "Enter vault number to view info: " vault_num
+        echo
+        ui_ask "Vault #"; read -r vault_num
         if ! [[ "$vault_num" =~ ^[0-9]+$ ]] || ((vault_num < 1)) || ((vault_num > ${#vault_list[@]})); then
-            echo -e "${RED}Invalid selection.${NC}"
+            ui_err "Invalid selection."
             return 1
         fi
         selected_vault_name="${vault_list[$((vault_num-1))]}"
@@ -667,41 +647,41 @@ show_vault_info() {
     local config_file="$selected_vault_path/${CONFIG[CONFIG_NAME]}"
     local log_file="$selected_vault_path/${CONFIG[LOG_NAME]}"
 
-    echo -e "${CYAN}Vault Name:${NC} $selected_vault_name"
-    echo -e "${CYAN}Vault Path:${NC} $selected_vault_path"
-    echo -e "${CYAN}Created:${NC} $(stat -c %y "$selected_vault_path" 2>/dev/null | cut -d' ' -f1 || echo 'Unknown')"
+    ui_kv "Name" "$selected_vault_name" 10
+    ui_kv "Path" "${selected_vault_path/#$HOME/\~}" 10
+    ui_kv "Created" "$(stat -c %y "$selected_vault_path" 2>/dev/null | cut -d' ' -f1 || echo 'Unknown')" 10
 
     if [[ -f "$vault_file" ]]; then
         local file_size=$(stat -c %s "$vault_file" 2>/dev/null || echo "0")
-        echo -e "${CYAN}Vault File Size:${NC} $file_size bytes"
+        ui_kv "Size" "$file_size bytes" 10
         # Try to decrypt and count servers
         local temp_file=$(create_svm_temp_file 'info')
         passphrase="$master_passphrase"
         if decrypt_vault "$vault_file" "$temp_file" 2>/dev/null; then
             local server_count=$(wc -l < "$temp_file" 2>/dev/null | tr -d ' ')
             server_count=${server_count:-0}
-            echo -e "${CYAN}Server Count:${NC} $server_count"
+            ui_kv "Servers" "$server_count" 10
         else
-            echo -e "${CYAN}Server Count:${NC} Unable to decrypt"
+            ui_kv "Servers" "unable to decrypt" 10
         fi
         shred -zfu "$temp_file" 2>/dev/null
     else
-        echo -e "${CYAN}Vault File:${NC} Not found"
-        echo -e "${CYAN}Server Count:${NC} 0"
+        ui_kv "Vault file" "not found" 10
+        ui_kv "Servers" "0" 10
     fi
 
     if [[ -f "$config_file" ]]; then
         local config_count=$(grep -c "=" "$config_file" 2>/dev/null || echo "0")
-        echo -e "${CYAN}Configuration:${NC} Loaded ($config_count settings)"
+        ui_kv "Config" "$config_count settings" 10
     else
-        echo -e "${CYAN}Configuration:${NC} Using defaults"
+        ui_kv "Config" "defaults" 10
     fi
 
     if [[ -f "$log_file" ]]; then
         local log_size=$(stat -c %s "$log_file" 2>/dev/null || echo "0")
-        echo -e "${CYAN}Log File Size:${NC} $log_size bytes"
+        ui_kv "Log size" "$log_size bytes" 10
     else
-        echo -e "${CYAN}Log File:${NC} Not found"
+        ui_kv "Log" "not found" 10
     fi
 
     return 0
@@ -712,8 +692,8 @@ auto_create_default_vault() {
     local default_vault_name="default"
     local default_vault_path="$vaults_dir/$default_vault_name"
     
-    echo -e "${BLUE}No vault is currently selected.${NC}"
-    echo -e "${YELLOW}Creating a default vault for you...${NC}"
+    ui_info "No vault is currently selected."
+    ui_step "Creating a default vault"
     
     # Create the default vault directory
     mkdir -p "$default_vault_path"
@@ -745,11 +725,11 @@ auto_create_default_vault() {
     
     # Encrypt and save the empty vault
     if encrypt_vault "$tmp_servers_file" "$servers_file"; then
-        echo -e "${GREEN}✅ Default vault '$default_vault_name' created and activated.${NC}"
+        ui_ok "Default vault '$default_vault_name' created and activated."
         log_event "VAULT_AUTO_CREATED" "Default vault auto-created: $default_vault_name"
         return 0
     else
-        echo -e "${RED}Failed to create default vault.${NC}"
+        ui_err "Failed to create default vault."
         return 1
     fi
 }
@@ -762,10 +742,10 @@ search_all_vaults() {
     local found_servers=()
     local found_vaults=()
 
-    echo -e "\n${BLUE}=== Global Search: '$search_term' Across All Vaults ===${NC}"
+    ui_section "Searching all vaults for '$search_term'"
 
     [[ ! -d "$vaults_dir" ]] && {
-        echo -e "${RED}No vaults directory found.${NC}"
+        ui_err "No vaults directory found."
         return 1
     }
 
@@ -783,7 +763,7 @@ search_all_vaults() {
         local tmp_file
         tmp_file=$(create_svm_temp_file 'search')
         if ! decrypt_vault "$vault_file" "$tmp_file" >/dev/null 2>&1; then
-            rm -f "$tmp_file"
+            shred -zfu "$tmp_file" 2>/dev/null || rm -f "$tmp_file"
             continue
         fi
 
@@ -800,12 +780,12 @@ search_all_vaults() {
                 found_vaults+=("$vault_name")
             fi
         done < "$tmp_file"
-        rm -f "$tmp_file"
+        shred -zfu "$tmp_file" 2>/dev/null || rm -f "$tmp_file"
     done
 
     # ── No matches? ─────────────────────────────────────────────────────────────
     if ! $found_any; then
-        echo -e "${YELLOW}No servers matching '$search_term' found in any vault.${NC}"
+        ui_info "No servers match '$search_term' in any vault."
         return 1
     fi
 
@@ -814,84 +794,42 @@ search_all_vaults() {
         IFS='|' read -r name ip username password port group info <<< "${found_servers[0]}"
         vault_name="${found_vaults[0]}"
 
-        echo -e "\n${BLUE}Connecting to ${GREEN}$name${BLUE} (${GREEN}$ip${BLUE}) in vault '${GREEN}$vault_name${BLUE}'…${NC}"
+        ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
         STATS[connections_attempted]=$((STATS[connections_attempted]+1))
         log_event "CONNECTION_ATTEMPT" "Global search → $name ($ip)" "$name|$ip"
 
-        if command -v sshpass &>/dev/null; then
-            sshpass -p "$password" ssh -o StrictHostKeyChecking=no -p "$port" "$username@$ip"
-        else
-            ssh -p "$port" "$username@$ip"
-        fi
+        ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
         return $?
     fi
 
-    # ── Multiple matches → draw dynamic table ──────────────────────────────────
-    echo -e "\n${CYAN}=== Search Results ===${NC}"
-    echo -e "${BLUE}Found ${GREEN}${#found_servers[@]}${BLUE} matching servers:${NC}\n"
-
-    # dynamic Vault-column width
-    local vault_header="Vault"
-    local max_v_len=${#vault_header}
-    for vn in "${found_vaults[@]}"; do
-        (( ${#vn} > max_v_len )) && max_v_len=${#vn}
-    done
-    local vcol_w=$max_v_len
-
-    # fixed widths for other columns
-    local c1=3 c2=15 c3=17 c4=12
-    local d1=$((c1+2)) d2=$((c2+2)) d3=$((c3+2)) d4=$((c4+2)) d5=$((vcol_w+2))
-    local b1 b2 b3 b4 b5
-    b1=$(printf '─%.0s' $(seq 1 $d1))
-    b2=$(printf '─%.0s' $(seq 1 $d2))
-    b3=$(printf '─%.0s' $(seq 1 $d3))
-    b4=$(printf '─%.0s' $(seq 1 $d4))
-    b5=$(printf '─%.0s' $(seq 1 $d5))
-
-    # header row
-    echo -e "${CYAN}┌${b1}┬${b2}┬${b3}┬${b4}┬${b5}┐${NC}"
-    printf "${CYAN}│ ${YELLOW}%-3s${CYAN} │ ${YELLOW}%-15s${CYAN} │ ${YELLOW}%-17s${CYAN} │ ${YELLOW}%-12s${CYAN} │ ${YELLOW}%-*s${CYAN} │${NC}\n" \
-        "#" "Name" "IP Address" "Username" "$vcol_w" "$vault_header"
-    echo -e "${CYAN}├${b1//?/─}┼${b2//?/─}┼${b3//?/─}┼${b4//?/─}┼${b5//?/─}┤${NC}"
-
-    # data rows (alternating)
+    # ── Multiple matches → table + selection ───────────────────────────────────
+    echo
+    local -a rows=()
     for i in "${!found_servers[@]}"; do
-        IFS='|' read -r name ip username password port group info <<< "${found_servers[$i]}"
-        local vault_disp="${found_vaults[$i]:0:vcol_w}"
-        if (( i % 2 == 0 )); then
-            printf "${CYAN}│ ${GREEN}%-3s${CYAN} │ ${GREEN}%-15s${CYAN} │ ${GREEN}%-17s${CYAN} │ ${GREEN}%-12s${CYAN} │ ${GREEN}%-*s${CYAN} │${NC}\n" \
-                $((i+1)) "$name" "$ip" "$username" "$vcol_w" "$vault_disp"
-        else
-            printf "${CYAN}│ ${CYAN}%-3s${CYAN} │ ${CYAN}%-15s${CYAN} │ ${CYAN}%-17s${CYAN} │ ${CYAN}%-12s${CYAN} │ ${CYAN}%-*s${CYAN} │${NC}\n" \
-                $((i+1)) "$name" "$ip" "$username" "$vcol_w" "$vault_disp"
-        fi
+        rows+=("$(server_table_row $((i + 1)) "${found_servers[$i]}" "${found_vaults[$i]}")")
     done
+    ui_table "$(ui_row "#" "NAME" "ADDRESS" "USER" "GROUP" "VAULT")" "${rows[@]}"
+    echo
+    ui_info "${#found_servers[@]} servers match '$search_term'"
 
-    # bottom border
-    echo -e "${CYAN}└${b1}┴${b2}┴${b3}┴${b4}┴${b5}┘${NC}"
-
-    # prompt for selection
-    echo -e "\n${YELLOW}💡 Select a server number to connect:${NC}"
-    read -p "Enter server number: " selection
-    if ! [[ "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > ${#found_servers[@]} )); then
-        echo -e "${RED}❌ Invalid selection.${NC}"
+    echo
+    ui_ask "Connect to (# or name)"; read -r selection
+    local idx rc=0
+    idx=$(resolve_server_choice "$selection" "${found_servers[@]}") || rc=$?
+    if (( rc != 0 )); then
+        _bad_server_choice "$selection" "$rc" "${#found_servers[@]}"
         return 1
     fi
 
     # SSH to the chosen server
-    local idx=$((selection-1))
     IFS='|' read -r name ip username password port group info <<< "${found_servers[$idx]}"
     vault_name="${found_vaults[$idx]}"
 
-    echo -e "\n${BLUE}Connecting to ${GREEN}$name${BLUE} (${GREEN}$ip${BLUE}) in vault '${GREEN}$vault_name${BLUE}'…${NC}"
+    ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
     STATS[connections_attempted]=$((STATS[connections_attempted]+1))
     log_event "CONNECTION_ATTEMPT" "User selected $name ($ip)" "$name|$ip"
 
-    if command -v sshpass &>/dev/null; then
-        sshpass -p "$password" ssh -o StrictHostKeyChecking=no -p "$port" "$username@$ip"
-    else
-        ssh -p "$port" "$username@$ip"
-    fi
+    ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
 
     cleanup
     exit 0

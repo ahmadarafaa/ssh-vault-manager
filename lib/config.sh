@@ -4,18 +4,23 @@
 # CONFIGURATION MODULE
 # ============================================================================
 
-# Get version from VERSION file
+# Version: the VERSION file at the project root is the single source.
+# It holds a plain "X.Y.Z" (a leading "v" is tolerated). Releases update it
+# with scripts/release.sh; install.sh/update.sh record build details in
+# BUILD_INFO next to it (shown by `svm --version`).
 read_version_file() {
     local version_file="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/VERSION"
-    if [[ -f "$version_file" ]]; then
-        cat "$version_file"
-    else
-        echo "2.0.0"  # Default fallback version
+    local v=""
+    if [[ -r "$version_file" ]]; then
+        v=$(tr -d ' \t\r\n' < "$version_file")
+        v="${v#v}"
     fi
+    echo "${v:-unknown}"
 }
 
 # Set SVM version from the central VERSION file
 SVM_VERSION=$(read_version_file)
+export SVM_VERSION
 
 # Default configuration
 declare -A CONFIG=(
@@ -40,8 +45,26 @@ declare -A CONFIG=(
     [BACKUP_RETENTION]=5
 )
 
+# Data directory (vaults, logs, master passphrase verifier, temp fallback).
+# Default ~/.svm; override with SVM_HOME. SVM_CONFIG_DIR is accepted as the
+# older, previously documented name. Relative paths are resolved against the
+# directory svm was started from; "~" is expanded.
+svm_resolve_home() {
+    local dir="${SVM_HOME:-${SVM_CONFIG_DIR:-$HOME/.svm}}"
+    dir="${dir/#\~/$HOME}"
+    [[ "$dir" == /* ]] || dir="$PWD/$dir"
+    while [[ "$dir" == */ && "$dir" != "/" ]]; do dir="${dir%/}"; done
+    if [[ "$dir" == "/" || "$dir" == "$HOME" ]]; then
+        echo "svm: refusing to use '$dir' as the data directory (SVM_HOME)" >&2
+        exit 1
+    fi
+    echo "$dir"
+}
+
 # Vault management variables
-base_vault_dir="$HOME/.svm"
+base_vault_dir="$(svm_resolve_home)" || exit 1
+SVM_HOME="$base_vault_dir"
+export SVM_HOME
 vaults_dir="$base_vault_dir/vaults"
 current_vault_name=""
 vault=""
@@ -75,13 +98,25 @@ declare -A STATS=(
 )
 
 # Master passphrase management
-master_hash_file="$base_vault_dir/.master_hash"
+master_check_file="$base_vault_dir/.master_check"  # PBKDF2 verifier (current)
+master_hash_file="$base_vault_dir/.master_hash"    # legacy SHA-256, migrated on login
 master_passphrase=""
 
-# Enhanced temp directory management
-SVM_TEMP_DIR="/tmp/.svm-temp"
-SVM_TEMP_PREFIX="svm-$(whoami)-"
-SVM_TEMP_RETENTION_DAYS=30
+# Persisted failed-login counter (see check_rate_limit)
+login_attempts_file="$base_vault_dir/.login_attempts"
+
+# Temp directory for decrypted vault data.
+# Prefer the per-user runtime dir (tmpfs, mode 700, owned by the user) and
+# fall back to a directory inside ~/.svm. Never a shared, predictable /tmp
+# path, which another local user could pre-create. Each session gets its own
+# subdirectory, so concurrent sessions do not delete each other's files.
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]]; then
+    SVM_TEMP_BASE="$XDG_RUNTIME_DIR/svm"
+else
+    SVM_TEMP_BASE="$base_vault_dir/tmp"
+fi
+SVM_TEMP_DIR="$SVM_TEMP_BASE/session-$$"
+SVM_TEMP_PREFIX="svm-"
 
 # Rate limiting variables
 declare -A RATE_LIMITS=(

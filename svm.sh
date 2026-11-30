@@ -9,13 +9,11 @@ fi
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Get version from VERSION file before anything else
-SVM_VERSION=$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null | tr -d '\n' || echo "unknown")
-export SVM_VERSION
-
 # ============================================================================
-# SSH Vault Manager ${SVM_VERSION} - Modular Version
+# SSH Vault Manager
 # ============================================================================
+# The version comes from the VERSION file (read in lib/config.sh); run
+# `svm --version` to see it with the build details.
 #
 # DESCRIPTION:
 #   A secure command-line tool for managing SSH connection details across
@@ -24,14 +22,17 @@ export SVM_VERSION
 #   encrypted vaults.
 #
 # SECURITY FEATURES:
-#   - Secure memory handling (no core dumps, cleared command history)
-#   - Strong encryption using OpenSSL (AES-256-CBC by default)
-#   - Process isolation to prevent side-channel attacks
-#   - Secure temporary files with automatic cleanup
-#   - Master passphrase used for vault encryption
-#   - No plaintext credentials stored on disk
+#   - No core dumps, command history disabled
+#   - OpenSSL encryption (AES-256-CBC, PBKDF2-SHA512, 600k iterations)
+#   - Master passphrase verified with a PBKDF2 verifier (no fast hash stored)
+#   - Passphrases and server passwords never passed on a command line
+#   - SSH host keys pinned on first use (StrictHostKeyChecking=accept-new)
+#   - Atomic vault writes (a failed save never damages the existing vault)
+#   - Decrypted data only in per-session temp files (XDG_RUNTIME_DIR when
+#     available), shredded on exit. Note: shred is best-effort on SSDs and
+#     copy-on-write filesystems.
 #   - Restrictive file permissions (umask 077)
-#   - Comprehensive security event logging
+#   - Security event logging
 #
 # DEPENDENCIES:
 #   - bash:     Version 4.0 or higher
@@ -43,12 +44,12 @@ export SVM_VERSION
 #
 # CONFIGURATION:
 #   Environment variables that can be used to customize behavior:
-#   - SVM_LAUNCH_DIR:      Directory from which svm was launched
-#   - SVM_CONFIG_DIR:      Override configuration directory
-#   - SVM_DEFAULT_VAULT:   Set the default vault to use
-#   - SVM_EDITOR:          Text editor for editing server details
-#   - SVM_LOG_LEVEL:       Control verbosity of logging
-#   - SVM_NO_COLOR:        Disable colored output
+#   - SVM_HOME:            Data directory (vaults, logs, settings).
+#                          Default: ~/.svm. Set by install.sh --data-dir.
+#   - SVM_CONFIG_DIR:      Older name for SVM_HOME, still accepted
+#   - SVM_NO_COLOR, NO_COLOR: Disable colored output
+#   - SVM_LAUNCH_DIR:      Directory from which svm was launched (relative
+#                          export/import paths are resolved against it)
 #
 # MODULE SYSTEM:
 #   The application uses a modular architecture with separate library files:
@@ -65,6 +66,9 @@ export SVM_VERSION
 #   svm servername              # Search and connect to a server
 #   svm --vault prod servername # Search in a specific vault
 #   svm -v staging servername   # Same as above, shorthand version
+#   svm --version               # Show version and build details
+#   svm --cleanup               # Wipe temp files of interrupted sessions
+#   SVM_HOME=/secure/svm svm    # Use another data directory
 #
 # AUTHOR:
 #   SSH Vault Manager Team
@@ -93,14 +97,7 @@ LIB_DIR="$SCRIPT_DIR/lib"
 
 # Source all modules
 source "$LIB_DIR/config.sh"
-# --- Ensure color variables are set ---
-: "${RED:=}"
-: "${GREEN:=}"
-: "${YELLOW:=}"
-: "${BLUE:=}"
-: "${MAGENTA:=}"
-: "${CYAN:=}"
-: "${NC:=}"
+source "$LIB_DIR/ui.sh"       # colours (honours NO_COLOR / SVM_NO_COLOR) and output helpers
 source "$LIB_DIR/security.sh"
 source "$LIB_DIR/utils.sh"
 source "$LIB_DIR/encryption.sh"
@@ -113,9 +110,34 @@ source "$LIB_DIR/menu.sh"
 # ============================================================================
 
 main() {
+    # svm --version: no passphrase, no files touched
+    if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
+        trap - EXIT   # skip the security module's exit logging (it creates the data dir)
+        show_version
+        exit 0
+    fi
+
     # Initialize secure environment and process isolation
     setup_secure_environment
     setup_process_isolation
+
+    # Wipe decrypted data however the session ends (see cleanup in utils.sh).
+    # Set before the passphrase prompt so every exit path is covered.
+    trap 'cleanup' EXIT INT TERM HUP QUIT
+
+    # Sweep files left by sessions that could not clean up (kill -9, crash,
+    # power loss). Live sessions are never touched.
+    cleanup_old_temp_files >/dev/null 2>&1 || true
+
+    # svm --cleanup: only sweep leftovers, no passphrase needed
+    if [[ "${1:-}" == "--cleanup" ]]; then
+        if (( ${STALE_DIRS_CLEANED:-0} > 0 )); then
+            ui_ok "Wiped temporary files of ${STALE_DIRS_CLEANED} interrupted session(s)"
+        else
+            ui_ok "No leftover temporary files found"
+        fi
+        exit 0
+    fi
 
     # Prompt for master passphrase at startup
     verify_master_passphrase
@@ -163,15 +185,12 @@ main() {
         if ! load_current_vault; then
             # Check if this is a fresh installation (no vaults exist)
             if [[ ! -d "$vaults_dir" ]] || [[ -z "$(ls -A "$vaults_dir" 2>/dev/null)" ]]; then
-                echo -e "${YELLOW}Welcome to SSH Vault Manager!${NC}"
-                echo -e "${BLUE}This appears to be your first time using SVM.${NC}"
-                echo -e "${CYAN}You can start using the system right away:${NC}"
-                echo -e "  • Use 'V' for Vault Management to create your first vault"
-                echo -e "  • Or use option '1' to Add a Server (a default vault will be created)"
+                ui_info "No vaults yet."
+                ui_hint "Press v to create a vault, or 2 to add a server (a default vault is created)"
             else
                 # Vaults exist but none selected
-                echo -e "${YELLOW}Welcome to SSH Vault Manager with Multi-Vault Support!${NC}"
-                echo -e "${BLUE}Use 'V' for Vault Management to create or select a vault.${NC}"
+                ui_info "No vault selected."
+                ui_hint "Press v to create or select a vault"
             fi
         fi
     else
@@ -185,8 +204,6 @@ main() {
         save_default_config
     fi
 
-    # Set trap for cleanup
-    trap 'cleanup' INT TERM EXIT
 
     log_event "SESSION_START" "SVM session started with vault management" "PID:$$"
     log_security_event "SESSION_STARTED" "SVM session started" "INFO"
@@ -208,7 +225,7 @@ main() {
                 init_file_paths
                 load_config
             else
-                echo -e "${RED}Vault '$vault_arg' not found.${NC}"
+                ui_err "Vault '$vault_arg' not found."
                 exit 1
             fi
         fi
@@ -220,13 +237,13 @@ main() {
             if ! decrypt_vault "$servers_file" "$tmp_servers_file" 2>/dev/null; then
                 # Securely wipe passphrase after decryption attempt
                 safe_memory_wipe "passphrase" 2>/dev/null || true
-                echo -e "${YELLOW}No servers found in vault '$current_vault_name'.${NC}"
-                echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+                ui_info "No servers found in vault '$current_vault_name'."
+                ui_hint "Run svm and press 2 to add a server"
                 exit 0
             fi
         else
-            echo -e "${YELLOW}Vault '$current_vault_name' is empty.${NC}"
-            echo -e "${YELLOW}Use 'Add Server' to add your first server.${NC}"
+            ui_info "Vault '$current_vault_name' is empty."
+            ui_hint "Run svm and press 2 to add a server"
             exit 0
         fi
         
@@ -235,11 +252,10 @@ main() {
         search_servers --no-prompt
         cleanup
     elif [[ -n "$server_name" ]]; then
-        echo -e "${GREEN}Global search mode: searching all vaults for '$server_name'${NC}"
         search_all_vaults "$server_name"
         cleanup
     else
-        clear
+        clear 2>/dev/null || true
         banner
         show_menu
     fi

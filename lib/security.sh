@@ -31,23 +31,57 @@ declare -A SENSITIVE_VAR_ACCESS=()
 # Default security level (can be overridden in user config)
 : "${MEMORY_SECURITY_LEVEL:=medium}"
 
+# Login attempts are persisted to $login_attempts_file so restarting the
+# program does not reset the counter. (This only slows down casual guessing;
+# the real protection against offline attacks is the PBKDF2 cost.)
+_load_login_attempts() {
+    local count="" last=""
+    if [[ -f "$login_attempts_file" ]]; then
+        read -r count last <"$login_attempts_file" 2>/dev/null || true
+    fi
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    RATE_LIMITS[login_attempts]=$count
+    RATE_LIMITS[last_attempt]=$last
+}
+
+_save_login_attempts() {
+    printf '%s %s\n' "${RATE_LIMITS[login_attempts]}" "${RATE_LIMITS[last_attempt]}" \
+        >"$login_attempts_file" 2>/dev/null &&
+        chmod 600 "$login_attempts_file" 2>/dev/null
+}
+
+reset_rate_limit() {
+    case "$1" in
+        "login")
+            RATE_LIMITS[login_attempts]=0
+            RATE_LIMITS[last_attempt]=0
+            rm -f -- "$login_attempts_file" 2>/dev/null
+            ;;
+        "search")
+            RATE_LIMITS[search_attempts]=0
+            ;;
+    esac
+}
+
 # Rate limiting functions
 check_rate_limit() {
     local action="$1"
     local current_time=$(date +%s)
-    
+
     case "$action" in
         "login")
+            _load_login_attempts
             if [[ ${RATE_LIMITS[login_attempts]} -ge ${RATE_LIMITS[max_attempts]} ]]; then
                 local time_diff=$((current_time - ${RATE_LIMITS[last_attempt]}))
                 if [[ $time_diff -lt ${RATE_LIMITS[lockout_duration]} ]]; then
                     local remaining=$((RATE_LIMITS[lockout_duration] - time_diff))
-                    echo -e "${RED}Too many login attempts. Please wait ${remaining} seconds.${NC}"
+                    ui_err "Too many login attempts. Please wait ${remaining} seconds."
                     log_security_event "RATE_LIMIT_EXCEEDED" "Login rate limit exceeded - $remaining seconds remaining" "WARNING"
                     return 1
                 else
                     # Reset rate limit after lockout period
-                    RATE_LIMITS[login_attempts]=0
+                    reset_rate_limit "login"
                 fi
             fi
             ;;
@@ -56,7 +90,7 @@ check_rate_limit() {
                 local time_diff=$((current_time - ${RATE_LIMITS[search_last_attempt]}))
                 if [[ $time_diff -lt ${RATE_LIMITS[search_lockout_duration]} ]]; then
                     local remaining=$((RATE_LIMITS[search_lockout_duration] - time_diff))
-                    echo -e "${RED}Too many search attempts. Please wait ${remaining} seconds.${NC}"
+                    ui_err "Too many search attempts. Please wait ${remaining} seconds."
                     log_security_event "RATE_LIMIT_EXCEEDED" "Search rate limit exceeded - $remaining seconds remaining" "WARNING"
                     return 1
                 else
@@ -75,8 +109,10 @@ update_rate_limit() {
     
     case "$action" in
         "login")
+            _load_login_attempts
             RATE_LIMITS[login_attempts]=$((${RATE_LIMITS[login_attempts]} + 1))
             RATE_LIMITS[last_attempt]=$current_time
+            _save_login_attempts
             ;;
         "search")
             RATE_LIMITS[search_attempts]=$((${RATE_LIMITS[search_attempts]} + 1))
@@ -119,46 +155,46 @@ validate_and_sanitize_server_input() {
     
     # Validate name
     if [[ -z "$name" ]]; then
-        echo -e "${RED}Server name cannot be empty.${NC}"
+        ui_err "Server name cannot be empty."
         return 1
     fi
     
     # Check for dangerous patterns in name
     if [[ "$name" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
-        echo -e "${RED}Server name contains invalid characters.${NC}"
+        ui_err "Server name contains invalid characters."
         log_security_event "INVALID_INPUT" "Dangerous characters detected in server name: $name" "WARNING"
         return 1
     fi
     
     # Validate IP address
     if ! [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-        echo -e "${RED}Invalid IP address format.${NC}"
+        ui_err "Invalid IP address format."
         return 1
     fi
     
     IFS='.' read -r -a ip_parts <<< "$ip"
     for part in "${ip_parts[@]}"; do
         if [[ $part -gt 255 ]]; then
-            echo -e "${RED}Invalid IP address: octets must be 0-255.${NC}"
+            ui_err "Invalid IP address: octets must be 0-255."
             return 1
         fi
     done
     
     # Validate port
     if ! [[ "$port" =~ ^[0-9]+$ ]] || [[ $port -lt 1 ]] || [[ $port -gt 65535 ]]; then
-        echo -e "${RED}Invalid port number: must be 1-65535.${NC}"
+        ui_err "Invalid port number: must be 1-65535."
         return 1
     fi
     
     # Validate username
     if [[ -z "$username" ]]; then
-        echo -e "${RED}Username cannot be empty.${NC}"
+        ui_err "Username cannot be empty."
         return 1
     fi
     
     # Check for dangerous patterns in username
     if [[ "$username" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
-        echo -e "${RED}Username contains invalid characters.${NC}"
+        ui_err "Username contains invalid characters."
         log_security_event "INVALID_INPUT" "Dangerous characters detected in username: $username" "WARNING"
         return 1
     fi
@@ -207,27 +243,27 @@ handle_error() {
     case $error_code in
         1)
             log_security_event "GENERAL_ERROR" "Error in $function_name: $error_message" "ERROR"
-            echo -e "${RED}Error: $error_message${NC}" >&2
+            ui_err "Error: $error_message"
             ;;
         2)
             log_security_event "PERMISSION_ERROR" "Permission denied in $function_name: $error_message" "WARNING"
-            echo -e "${RED}Permission denied: $error_message${NC}" >&2
+            ui_err "Permission denied: $error_message"
             ;;
         3)
             log_security_event "VALIDATION_ERROR" "Validation failed in $function_name: $error_message" "WARNING"
-            echo -e "${RED}Validation error: $error_message${NC}" >&2
+            ui_err "Validation error: $error_message"
             ;;
         4)
             log_security_event "CRYPTO_ERROR" "Cryptographic error in $function_name: $error_message" "CRITICAL"
-            echo -e "${RED}Cryptographic error: $error_message${NC}" >&2
+            ui_err "Cryptographic error: $error_message"
             ;;
         5)
             log_security_event "INTEGRITY_ERROR" "Integrity check failed in $function_name: $error_message" "CRITICAL"
-            echo -e "${RED}Integrity check failed: $error_message${NC}" >&2
+            ui_err "Integrity check failed: $error_message"
             ;;
         *)
             log_security_event "UNKNOWN_ERROR" "Unknown error ($error_code) in $function_name: $error_message" "ERROR"
-            echo -e "${RED}Unknown error ($error_code): $error_message${NC}" >&2
+            ui_err "Unknown error ($error_code): $error_message"
             ;;
     esac
 }
@@ -249,15 +285,15 @@ safe_execute() {
 # Initialize security directory structure
 init_security_directories() {
     # Ensure base vault directory exists
-    if [ ! -d "$HOME/.svm" ]; then
-        mkdir -p "$HOME/.svm"
-        chmod 700 "$HOME/.svm"
+    if [ ! -d "$base_vault_dir" ]; then
+        mkdir -p "$base_vault_dir"
+        chmod 700 "$base_vault_dir"
     fi
     
     # Ensure security log directory exists
-    if [ ! -d "$HOME/.svm/logs" ]; then
-        mkdir -p "$HOME/.svm/logs"
-        chmod 700 "$HOME/.svm/logs"
+    if [ ! -d "$base_vault_dir/logs" ]; then
+        mkdir -p "$base_vault_dir/logs"
+        chmod 700 "$base_vault_dir/logs"
     fi
 }
 
@@ -324,7 +360,7 @@ log_security_event() {
         security_log="$TEST_LOG_DIR/security.log"
     else
         # Use the security log in the logs directory for production
-        security_log="$HOME/.svm/logs/.security.log"
+        security_log="$base_vault_dir/logs/.security.log"
     fi
     
     # Create log directory if it doesn't exist
@@ -336,7 +372,7 @@ log_security_event() {
     
     # Alert on high-severity events
     if [[ "$severity" == "CRITICAL" ]]; then
-        echo -e "${RED}SECURITY ALERT: $event_type - $details${NC}" >&2
+        ui_err "security alert: $event_type - $details"
     fi
 }
 
@@ -401,40 +437,29 @@ verify_directory_integrity() {
     return 0
 }
 
-# Secure temporary file creation
-create_secure_temp() {
-    local temp_file
-    temp_file=$(mktemp -p /tmp -t svm.XXXXXXXXXX)
-    
-    if [[ $? -ne 0 ]]; then
-        log_security_event "TEMP_FILE_CREATION_FAILED" "Failed to create secure temp file" "ERROR"
-        return 1
-    fi
-    
-    chmod 600 "$temp_file"
-    
-    # Verify ownership
-    if [[ "$(stat -c %u "$temp_file")" != "$(id -u)" ]]; then
-        rm -f "$temp_file"
-        log_security_event "TEMP_FILE_OWNERSHIP_VIOLATION" "Temp file $temp_file has wrong owner" "CRITICAL"
-        return 1
-    fi
-    
-    echo "$temp_file"
-}
-
 # Enhanced temp directory management
 setup_temp_directory() {
-    # Create SVM temp directory if it doesn't exist
+    if [[ -d "$SVM_TEMP_DIR" ]] && verify_directory_integrity "$SVM_TEMP_DIR"; then
+        return 0
+    fi
+
+    # Base directory (holds one subdirectory per session)
+    if [[ ! -d "$SVM_TEMP_BASE" ]]; then
+        mkdir -p "$SVM_TEMP_BASE" 2>/dev/null && chmod 700 "$SVM_TEMP_BASE"
+    fi
+    if ! verify_directory_integrity "$SVM_TEMP_BASE"; then
+        log_security_event "TEMP_DIR_INTEGRITY_FAILED" "Temp base directory integrity check failed: $SVM_TEMP_BASE" "CRITICAL"
+        return 1
+    fi
+
+    # Remove directories left behind by sessions that were killed
+    cleanup_old_temp_files
+
     if [[ ! -d "$SVM_TEMP_DIR" ]]; then
-        mkdir -p "$SVM_TEMP_DIR"
-        chmod 700 "$SVM_TEMP_DIR"
+        mkdir -m 700 "$SVM_TEMP_DIR" 2>/dev/null
         log_security_event "TEMP_DIR_CREATED" "SVM temp directory created: $SVM_TEMP_DIR" "INFO"
     fi
-    
-    # Clean old temp files (older than retention period)
-    cleanup_old_temp_files
-    
+
     # Verify directory integrity
     if ! verify_directory_integrity "$SVM_TEMP_DIR"; then
         log_security_event "TEMP_DIR_INTEGRITY_FAILED" "Temp directory integrity check failed: $SVM_TEMP_DIR" "CRITICAL"
@@ -490,43 +515,33 @@ register_temp_file() {
     chmod 600 "$cleanup_file" 2>/dev/null
 }
 
-# Clean up old temp files
+# Remove session directories whose owning process is no longer running
+# (left behind when a session was killed before its cleanup trap ran, e.g.
+# kill -9, a crash or a power cut). Sets STALE_DIRS_CLEANED to the count.
 cleanup_old_temp_files() {
-    local current_time=$(date +%s)
-    local retention_seconds=$((SVM_TEMP_RETENTION_DAYS * 24 * 3600))
-    local cleanup_file="$SVM_TEMP_DIR/.cleanup_list"
-    local temp_cleanup_file
-    
-    if [[ ! -f "$cleanup_file" ]]; then
-        return 0
-    fi
-    
-    # Create temporary cleanup file
-    temp_cleanup_file=$(mktemp -p "$SVM_TEMP_DIR" -t "${SVM_TEMP_PREFIX}cleanup-XXXXXXXXXX")
-    
-    # Process cleanup list
-    while IFS='|' read -r file_path timestamp; do
-        if [[ -f "$file_path" ]]; then
-            local file_age=$((current_time - timestamp))
-            
-            # Remove files older than retention period
-            if [[ $file_age -gt $retention_seconds ]]; then
-                shred -zfu -n "${CONFIG[SHRED_PASSES]}" "$file_path" 2>/dev/null
-                log_security_event "OLD_TEMP_FILE_CLEANED" "Old temp file cleaned: $file_path" "INFO"
-            else
-                # Keep file in cleanup list
-                echo "$file_path|$timestamp" >> "$temp_cleanup_file"
-            fi
+    local dir pid
+    STALE_DIRS_CLEANED=0
+    for dir in "$SVM_TEMP_BASE"/session-*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        pid="${dir##*/session-}"
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        [[ "$pid" == "$$" ]] && continue
+        if ! kill -0 "$pid" 2>/dev/null; then
+            find "$dir" -type f -exec shred -zfu -n "${CONFIG[SHRED_PASSES]}" {} \; 2>/dev/null
+            rm -rf -- "$dir" 2>/dev/null
+            STALE_DIRS_CLEANED=$((STALE_DIRS_CLEANED + 1))
+            log_security_event "OLD_TEMP_DIR_CLEANED" "Stale temp directory cleaned: $dir" "INFO"
         fi
-    done < "$cleanup_file"
-    
-    # Replace cleanup list with updated version
-    if [[ -f "$temp_cleanup_file" ]]; then
-        mv "$temp_cleanup_file" "$cleanup_file"
-        chmod 600 "$cleanup_file"
-    else
-        rm -f "$cleanup_file"
-    fi
+    done
+}
+
+# Shred every file in this session's temp directory (the directory stays).
+# Used before an SSH session starts and first thing in cleanup().
+wipe_session_files() {
+    [[ -n "${SVM_TEMP_DIR:-}" && -d "$SVM_TEMP_DIR" && ! -L "$SVM_TEMP_DIR" ]] || return 0
+    find "$SVM_TEMP_DIR" -type f -exec shred -zfu -n "${CONFIG[SHRED_PASSES]:-3}" {} + 2>/dev/null
+    find "$SVM_TEMP_DIR" -type f -delete 2>/dev/null   # in case shred is unavailable
+    return 0
 }
 
 # Clean up all SVM temp files
@@ -675,74 +690,6 @@ secure_exec() {
     fi
     
     return $exit_code
-}
-
-# Secure file operations
-secure_file_operation() {
-    local operation="$1"
-    local source="$2"
-    local destination="${3:-}"
-    
-    case "$operation" in
-        "read")
-            if [[ ! -f "$source" ]]; then
-                handle_error 2 "File not found: $source" "secure_file_operation"
-                return 1
-            fi
-            
-            # Verify file ownership
-            if [[ "$(stat -c %u "$source")" != "$(id -u)" ]]; then
-                log_security_event "FILE_OWNERSHIP_VIOLATION" "File ownership violation: $source" "WARNING"
-                handle_error 2 "File ownership violation: $source" "secure_file_operation"
-                return 1
-            fi
-            
-            # Read file securely
-            cat "$source" 2>/dev/null
-            ;;
-            
-        "write")
-            if [[ -z "$destination" ]]; then
-                handle_error 3 "No destination specified for write operation" "secure_file_operation"
-                return 1
-            fi
-            
-            # Create secure temporary file
-            local temp_file=$(mktemp -p /tmp -t svm.XXXXXXXXXX)
-            if [[ $? -ne 0 ]]; then
-                handle_error 1 "Failed to create temporary file" "secure_file_operation"
-                return 1
-            fi
-            
-            # Write to temporary file first
-            echo "$source" > "$temp_file"
-            
-            # Move atomically
-            mv "$temp_file" "$destination"
-            chmod 600 "$destination"
-            
-            # Verify destination
-            if [[ ! -f "$destination" ]]; then
-                handle_error 1 "Failed to write to destination: $destination" "secure_file_operation"
-                return 1
-            fi
-            ;;
-            
-        "delete")
-            if [[ ! -f "$source" ]]; then
-                handle_error 2 "File not found: $source" "secure_file_operation"
-                return 1
-            fi
-            
-            # Secure delete with shred
-            shred -zfu -n "${CONFIG[SHRED_PASSES]}" "$source" 2>/dev/null
-            ;;
-            
-        *)
-            handle_error 3 "Unknown operation: $operation" "secure_file_operation"
-            return 1
-            ;;
-    esac
 }
 
 # Secure network operations
