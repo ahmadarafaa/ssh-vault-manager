@@ -1,325 +1,303 @@
-# 🔐 SSH Vault Manager (SVM)
+# SSH Vault Manager (SVM)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Shell Script](https://img.shields.io/badge/Shell%20Script-Bash-blue.svg)](https://www.gnu.org/software/bash/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey.svg)](https://en.wikipedia.org/wiki/Linux)
-[![Version](https://img.shields.io/badge/Version-2.1.2-green.svg)](https://github.com/ahmadarafaa/ssh-vault-manager/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Shell: Bash](https://img.shields.io/badge/Shell-Bash%204%2B-blue.svg)](https://www.gnu.org/software/bash/)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20WSL-lightgrey.svg)](#requirements)
+[![Release](https://img.shields.io/github/v/release/ahmadarafaa/ssh-vault-manager?label=Release)](https://github.com/ahmadarafaa/ssh-vault-manager/releases)
 
-> **Unlock powerful SSH management with modular architecture, encrypted vaults, and advanced features—including secure, interactive password-based server access for effortless and safe connections.**
+> Your SSH passwords, encrypted and organized, so they can finally move out of `servers-FINAL-v2.txt`.
 
-This script is designed to securely manage and store SSH passwords. It provides encrypted vault storage and safe, interactive password-based SSH connections—all within a modular, extensible framework.
+SVM is a terminal tool for the servers that still log in with a password.
+It keeps their details (address, user, port, password, notes) in encrypted
+vaults, finds the one you need by number or name, and connects you without
+the password ever touching your clipboard, your shell history or a command line.
 
-## 📋 Table of Contents
+## Contents
 
-- [🎯 Overview](#-overview)
-- [✨ Features](#-features)
-- [🚀 Installation](#-installation)
-- [📖 Usage](#-usage)
-- [🔧 Configuration](#-configuration)
-- [📁 Project Structure](#-project-structure)
-- [🛡️ Security Features](#-security-features)
-- [🤝 Contributing](#-contributing)
-- [📄 License](#-license)
+- [Why](#why)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Everyday Use](#everyday-use)
+- [Configuration and Data](#configuration-and-data)
+- [Versions and Updates](#versions-and-updates)
+- [Security](#security)
+- [Project Structure](#project-structure)
+- [Contributing](#contributing)
+- [License](#license)
 
-## 🎯 Overview
+## Why
 
-SSH Vault Manager (SVM) is a comprehensive bash-based tool designed for managing multiple SSH servers with enhanced security features. It provides encrypted vault storage, secure authentication, and a user-friendly interface for server operations.
+You have 40 servers, 12 passwords and one sticky note. Some of those
+servers can't use SSH keys (appliances, legacy boxes, a vendor's "temporary"
+machine from 2019), and their passwords end up in spreadsheets, chat
+messages or someone's memory.
 
-### What does it do?
-- **Secure Server Credential Storage**: Organize and protect SSH credentials for servers across multiple environments
-- **Interactive Interface**: Beautiful, intuitive menu-driven interface
-- **Advanced Operations**: Connect, search, backup, and manage servers efficiently
-- **Modular Architecture**: Clean, maintainable codebase with separated concerns
+SVM gives them one encrypted home:
 
-### Why was it created?
-Managing multiple SSH servers with different credentials can be challenging and insecure. Traditional methods like storing passwords in plain text or using SSH keys without proper organization can lead to security vulnerabilities and operational inefficiencies.
+- **Encrypted vaults**: one per environment (production, staging, that one
+  client), all unlocked by a single master passphrase.
+- **Fast connections**: pick a server by number or by name and you are in.
+- **Search**: within a vault, or across all of them at once.
+- **Import and export**: move vaults between machines, encrypted with a new
+  passphrase (or as plain text, if you insist and confirm).
+- **Logs and statistics**: who connected where and when, plus security events.
 
-## ✨ Features
+## Requirements
 
-### 🔐 Security Features
-- **AES-256 Encryption**: All vault data is encrypted using industry-standard encryption
-- **Password Protection**: Master passphrase required for vault access
-- **Secure Credential Storage**: No plain text passwords stored
-- **Session Management**: Automatic cleanup and secure session handling
-- **Multi-level Security**: Configurable security levels with DOD-standard memory protection
-- **Variable Protection**: Advanced tracking and sanitization of sensitive variables
+| Tool | Version | Needed for |
+|------|---------|------------|
+| bash | 4.0+ | everything |
+| OpenSSL | 1.1.1+ (PBKDF2 support) | encryption |
+| ssh | any | connecting |
+| sshpass | any (optional) | logging in automatically; without it you type the password yourself |
+| git | any (optional) | `svm-update` |
 
-### 🗂️ Vault Management
-- **Multiple Vaults**: Create and manage separate vaults for different environments
-- **Import/Export**: Secure vault migration and backup capabilities
-- **Vault Operations**: Create, delete, rename, and manage vaults
+Tested on Linux and WSL. macOS is not supported yet: SVM relies on GNU tools
+such as `stat -c`. Patches are welcome.
 
-### 🔍 Server Operations
-- **Global Search**: Search across all vaults simultaneously
-- **Server Information**: Detailed server details and statistics
-- **Connection Logging**: Track connection history and usage
-
-### 🌟 Validation Features
-- **Centralized Input Validation**: Improved input validation with centralized validation logic, allowing for consistent checks across modules.
-- **Configuration Integrity**: Schema validation and upgrade handling for configuration files, ensuring consistency and reducing errors.
-
-### 🏃 Dry-Run Functionality
-- **Safe Execution**: New dry-run mode that allows users to preview the results of vault operations without making any changes, helping to prevent accidental modifications.
-- **Beautiful Interface**: Color-coded, intuitive menu system
-- **Error Handling**: Robust error handling with user-friendly messages
-- **Input Validation**: Improved input validation with centralized validation logic
-- **Version Checking**: Automated version comparison for dependencies.
-- **Configuration Integrity**: Schema validation and upgrade handling for configuration files.
-- **Progress Feedback**: Clear status messages and progress indicators
-
-## 🚀 Installation
-
-### Recommended: Automated Installer
-
-Run the provided install script for a portable, user-local installation:
+## Installation
 
 ```sh
+git clone https://github.com/ahmadarafaa/ssh-vault-manager.git
+cd ssh-vault-manager
 sh install.sh
 ```
 
-- By default, this will install all files to `~/.local/share/opt/ssh-vault-manager` and create a wrapper command `svm` in `~/.local/bin`.
-- You can customize the install location and wrapper name:
-  ```sh
-  sh install.sh --install-dir /your/path --wrapper /usr/local/bin/svm
-  ```
-- Vaults and logs live in `~/.svm` by default. To keep them somewhere else
-  (an encrypted disk, a USB stick, …), choose the data directory at install
-  time; the `svm`, `svm-update` and `svm-uninstall` commands remember it:
-  ```sh
-  sh install.sh --data-dir /secure/disk/svm
-  ```
-- After install, you can run `svm` from any directory (ensure `~/.local/bin` is in your PATH).
+The installer:
 
-#### What does install.sh do?
-- Copies all project files to your chosen install directory (default: user-local XDG path)
-- Creates a lightweight wrapper script (`svm`) in your user bin directory
-- Warns if the bin directory is not in your PATH
-- Does not require root or sudo (unless you choose a system-wide location)
-- Creates all necessary directory structures for SVM operation
+1. checks the requirements above;
+2. copies the program to `~/.local/share/opt/ssh-vault-manager`;
+3. prepares the data directory `~/.svm`: it keeps existing vaults, offers to
+   restore a backup from a previous uninstall, or creates an empty vault
+   named `default`;
+4. creates the commands `svm`, `svm-update` and `svm-uninstall` in `~/.local/bin`.
 
-### Uninstallation
+No root access needed. If `~/.local/bin` is not in your `PATH`, the
+installer tells you the line to add. Running it again upgrades the program
+and leaves your vaults alone.
 
-To cleanly remove SSH Vault Manager, use the provided uninstall script:
+**Options** (`sh install.sh --help`):
 
 ```sh
-svm-uninstall
+sh install.sh --data-dir /secure/disk/svm   # keep vaults somewhere else (encrypted disk, USB stick, ...)
+sh install.sh --install-dir ~/apps/svm      # put the program somewhere else
+sh install.sh --wrapper ~/bin/vault         # call the command "vault" instead of "svm"
+sh install.sh --restore ~/svm-backup-<date> # restore a backup made by svm-uninstall
 ```
 
-The uninstallation process requires verification of your master passphrase to prevent accidental removals. This ensures that only authorized users can uninstall the application.
+The commands remember these choices, so `svm-update` and `svm-uninstall`
+need no options later.
 
-The uninstaller will:
-- Verify your master passphrase
-- Remove all SVM files from your installation directory
-- Delete the wrapper scripts from your bin directory
-- Provide an option to keep or remove your vault data
-- Thoroughly clean up any temporary or leftover files
+**Running without installing:** `bash svm.sh` from the cloned folder works
+too. Data still goes to `~/.svm` (or `$SVM_HOME`).
 
-### Manual Installation (Advanced)
+### Uninstalling
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/ahmadarafaa/ssh-vault-manager.git
-   cd ssh-vault-manager
-   ```
-2. **Set execution permissions:**
-   ```bash
-   chmod +x svm.sh
-   chmod +x lib/*.sh
-   ```
-3. **Run the script:**
-   ```bash
-   ./svm.sh
-   ```
-
-## 📖 Usage
-
-### First Time Setup
-
-1. **Install SVM (recommended):**
-   ```sh
-   sh install.sh
-   ```
-   After installation, use the `svm` command from any directory:
-   ```sh
-   svm
-   ```
-
-2. **Create your first vault:**
-   - Select "Vault Management" → "Create New Vault"
-   - Enter a vault name (e.g., "production-servers")
-   - Set a master passphrase
-
-3. **Add your first server:**
-   - Select "Server Management" → "Add Server"
-   - Enter server details (name, IP, username, password, port)
-   - The server will be encrypted and stored securely
-
-### Daily Operations
-
-#### Connecting to Servers
 ```sh
-svm
-# Select "Connect to Server" → Choose server → Connect
+svm-uninstall                 # asks what to do with your vaults (default: keep them)
+svm-uninstall --backup        # copy vaults to ~/svm-backup-<date>, then delete them
+svm-uninstall --delete-data   # delete vaults too, for good
+svm-uninstall --yes           # no questions; vaults are kept
 ```
 
-#### Managing Multiple Environments
+Before removing anything, the uninstaller shows what it will do and asks
+for your master passphrase. Deleted files are overwritten with `shred` when
+it is available. Breaking up is hard; losing your vaults by accident
+shouldn't be.
+
+## Quick Start
+
+1. Run `svm`. The first run asks you to choose a **master passphrase**. It
+   protects every vault, and there is no recovery if you forget it, so pick
+   one you will remember (and your colleagues won't guess).
+2. Press `2` to add a server: name, IP address, username (default `root`),
+   port (default `22`), group, notes and password.
+3. Press `1` to connect, then type the server's number or name.
+
+That's it. The `default` vault is ready from the start; create more when you
+need them.
+
+## Everyday Use
+
+### The main menu
+
+```
+Servers
+  1  Connect                4  Modify
+  2  Add                    5  List
+  3  Remove                 6  Search this vault
+
+Vaults & tools
+  v  Vault management       7  Search all vaults
+  8  Logs                   9  Verify integrity
+  s  Statistics             h  Health check
+  ?  Configuration          c  Clear screen
+
+  q  Quit
+```
+
+Wherever SVM asks for a server, you can type its number or its name.
+
+**Vault management** (`v`) creates, lists, selects, renames and deletes
+vaults, shows vault information, and imports or exports them. Exports are
+either an encrypted file with a new passphrase (for moving to another
+machine) or plain text (which you must confirm, because it contains every
+password unencrypted).
+
+### From the command line
+
 ```sh
-svm
-# Vault Management → Create New Vault
-# - production-vault
-# - staging-vault
-# - development-vault
+svm                        # interactive menu
+svm web01                  # search all vaults for "web01" and connect
+svm --vault prod web01     # search only the "prod" vault (short: -v)
+svm --version              # version, installed commit and data directory
+svm --cleanup              # wipe temporary files left by an interrupted session
 ```
 
-#### Searching Across All Servers
-```sh
-svm
-# Select "Global Search" → Enter search term
+### When things go wrong
+
+Decrypted data is wiped automatically when SVM exits, including on Ctrl+C,
+`kill`, a closed terminal or a dropped connection. If a session could not
+clean up (`kill -9`, a crash, a power cut), the leftovers are wiped the next
+time SVM starts, or right away with `svm --cleanup`.
+
+## Configuration and Data
+
+### Environment variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `SVM_HOME` | Data directory (vaults, logs, settings) | `~/.svm` |
+| `SVM_CONFIG_DIR` | Older name for `SVM_HOME`, still accepted | not set |
+| `NO_COLOR`, `SVM_NO_COLOR` | Turn off colors (they are also off when output is piped) | not set |
+
+`SVM_HOME` can be set for one run (`SVM_HOME=/mnt/usb/svm svm`) or in your
+shell profile. If you installed with `--data-dir`, the commands already set it.
+
+### What lives in the data directory
+
 ```
-
-### Advanced Usage
-
-#### Importing Existing Server Lists
-```sh
-svm
-# Vault Management → Import Vault → Select file
-```
-
-#### Exporting Vaults
-```sh
-svm
-# Vault Management → Export Vault → Choose format
-```
-
-#### Cleaning Up After an Interrupted Session
-Decrypted data is wiped automatically when svm exits, including on Ctrl+C,
-`kill`, a closed terminal or a dropped connection. A session that could not
-clean up (`kill -9`, a crash, a power cut) is swept the next time svm starts.
-To sweep without logging in:
-```sh
-svm --cleanup
-```
-
-## 🔧 Configuration
-
-### Environment Variables
-| Variable                  | Description                                              | Default  |
-|---------------------------|----------------------------------------------------------|----------|
-| `SVM_HOME`                | Data directory (vaults, logs, settings)                  | `~/.svm` |
-| `SVM_CONFIG_DIR`          | Older name for `SVM_HOME`, still accepted                | –        |
-| `SVM_NO_COLOR`, `NO_COLOR`| Disable colored output (also off when output is piped)   | unset    |
-
-`SVM_HOME` can be set per command (`SVM_HOME=/mnt/usb/svm svm`) or in your
-shell profile. If you installed with `--data-dir`, the wrappers already set it.
-
-### File Structure
-```
-~/.svm/                          # or $SVM_HOME
+~/.svm/                              # or $SVM_HOME
 ├── vaults/
-│   ├── production-vault/
-│   │   ├── .vault.enc           # Encrypted server data
-│   │   ├── .svm.conf            # Vault configuration
-│   │   └── .connection.log      # Connection history
-│   └── staging-vault/
-├── logs/.security.log           # Security events
-├── exported-vaults/             # Default export location
-├── .master_check                # Master passphrase verifier (PBKDF2, no hash)
-├── .vault_registry              # Vault registry
-└── tmp/                         # Session temp files, only if $XDG_RUNTIME_DIR is unavailable
+│   ├── default/
+│   │   ├── .vault.enc               # the servers, encrypted
+│   │   ├── .svm.conf                # vault settings
+│   │   ├── .connection.log          # connection history
+│   │   ├── .stats                   # session statistics
+│   │   └── vault_backup_<date>.enc  # automatic copy made before a modify or remove
+│   └── production/
+├── logs/.security.log               # security events
+├── exported-vaults/                 # default export location
+├── <vault>_backup_<date>.enc        # encrypted copy of a deleted vault
+├── .master_check                    # master passphrase verifier (PBKDF2)
+├── .vault_registry                  # list of vaults
+├── .current_vault                   # the vault selected last
+├── .login_attempts                  # failed logins, for the lockout
+└── tmp/                             # session files, only if $XDG_RUNTIME_DIR is unavailable
 ```
 
-## 🔢 Versions and Updates
+Everything is readable by your user only (folders `700`, files `600`).
 
-The `VERSION` file is the single source of the version number. Nothing else
-needs editing by hand.
+## Versions and Updates
 
-**Check what you are running**
+The `VERSION` file holds the version number; nothing else needs editing.
+
 ```sh
 svm --version
-# SSH Vault Manager v2.2.0 (commit eb98d10, installed 2026-11-30)
+# SSH Vault Manager v2.2.0 (commit 00bcd64, installed 2026-12-01)
 # data: ~/.svm
-```
-The installer and updater record the exact commit and install date in a
-`BUILD_INFO` file next to the code, so the version shown is always the one
-that is installed.
 
-**Update an installation**
-```sh
-svm-update            # says "Already up to date" when nothing changed
-svm-update --dry-run  # shows e.g. "Would update: 2.2.0 -> 2.3.0"
+svm-update            # "Already up to date", or e.g. "Updated: 2.2.0 -> 2.3.0"
+svm-update --dry-run  # show what would change
 svm-update --force    # reinstall even if up to date
 ```
-Updates replace the code only; vaults and settings are not touched.
 
-**Release a new version (maintainers)**
+Updates replace the program only; vaults and settings are not touched. The
+previous version is kept in `~/svm-backup-before-update-<date>`, just in case.
+
+**Releasing a new version (maintainers):**
+
 1. List the changes under `## [Unreleased]` in `CHANGELOG.md` and commit them.
-2. Run:
-   ```sh
-   scripts/release.sh 2.3.0
-   ```
-   It checks the version is higher than the current one, writes `VERSION`,
-   turns `[Unreleased]` into `[2.3.0] - <date>`, then commits and tags `v2.3.0`.
-3. Publish: `git push --follow-tags`. Users get it with `svm-update`.
+2. Run `scripts/release.sh 2.3.0`. It checks the new version is higher, writes
+   `VERSION`, turns `[Unreleased]` into `[2.3.0] - <date>`, then commits and
+   tags `v2.3.0`.
+3. Publish with `git push --follow-tags`. Users get it with `svm-update`.
 
-## 📁 Project Structure
+## Security
+
+What SVM does:
+
+- **Encryption**: vaults use AES-256-CBC through OpenSSL, with a key derived
+  by PBKDF2-SHA512 (600,000 iterations) and a random salt on every save.
+- **Master passphrase**: checked against a PBKDF2-protected verifier. No fast
+  hash of it is stored. svm quits after 3 wrong tries, and after 5 failed
+  attempts in total (restarts included) it locks you out for 5 minutes.
+- **No secrets on the command line**: passphrases go to `openssl` through a
+  file descriptor, and server passwords go to `sshpass` through an environment
+  variable, so neither shows up in `ps`.
+- **SSH host keys**: pinned on first use (`StrictHostKeyChecking=accept-new`),
+  so a changed key is refused instead of silently accepted.
+- **Decrypted data**: kept only in a per-session folder (in `$XDG_RUNTIME_DIR`,
+  usually RAM), wiped before an SSH session starts and on every exit.
+- **Safe writes**: saving a vault is atomic, so a failed save never damages
+  the existing vault, and a backup is made before servers are modified or removed.
+- **Hardening**: core dumps are disabled, shell history is off, files are
+  created private (`umask 077`), and security events are logged without secrets.
+
+What it does not do:
+
+- It cannot protect you from someone who already controls your user account
+  (they could read your terminal or wait for you to type the passphrase).
+- `shred` cannot guarantee erasure on SSDs or copy-on-write filesystems;
+  full-disk encryption covers that gap.
+- A plain text export is exactly that. Treat it like the sticky note you
+  were trying to get rid of.
+
+Found a security problem? Please report it privately to the maintainer
+rather than in a public issue.
+
+## Project Structure
+
 ```
 ssh-vault-manager/
-├── svm.sh              # Main orchestrator script (entrypoint, sources all modules)
-├── VERSION             # The version number (single source)
+├── svm.sh              # entry point: loads the modules and starts the menu
+├── VERSION             # the version number
+├── CHANGELOG.md
 ├── lib/
-│   ├── config.sh       # Settings, data directory (SVM_HOME), version
-│   ├── ui.sh           # Terminal output: colors, messages, tables, prompts
-│   ├── encryption.sh
-│   ├── menu.sh
-│   ├── security.sh
-│   ├── server.sh
-│   ├── utils.sh
-│   └── vault.sh
+│   ├── config.sh       # settings, data directory, version
+│   ├── ui.sh           # terminal output: colors, messages, tables, prompts
+│   ├── encryption.sh   # vault encryption and the master passphrase
+│   ├── security.sh     # temp files, lockout, logging, cleanup helpers
+│   ├── vault.sh        # creating, selecting and managing vaults
+│   ├── server.sh       # adding, editing, searching and connecting to servers
+│   ├── menu.sh         # menus, import and export
+│   └── utils.sh        # shared helpers, statistics, exit cleanup
 ├── scripts/
-│   └── release.sh      # Bump VERSION, date the changelog, commit and tag
-├── install.sh          # Installer (user-local, portable; --data-dir)
-├── update.sh           # Updater (svm-update)
-└── uninstall.sh        # Uninstaller (svm-uninstall)
+│   └── release.sh      # bump the version, date the changelog, commit and tag
+├── install.sh          # installer
+├── update.sh           # updater (svm-update)
+└── uninstall.sh        # uninstaller (svm-uninstall)
 ```
 
-## 🛡️ Security Features
-- **AES-256-CBC** encryption for all sensitive data
-- **PBKDF2** key derivation for master passphrase
-- **Random SALT** generation for each encryption operation
-- **Secure cleanup** of temporary files
-- **Master passphrase** required for vault access
-- **Session timeout** for inactive sessions
-- **Input validation** to prevent injection attacks
-- **Secure deletion** of sensitive data
-- **No plain text** passwords stored anywhere
-- **Temporary file cleanup** after operations
-- **Error handling** without exposing sensitive information
-- **Logging** without sensitive data exposure
-- **Enhanced backup and restore** functionality with improved error handling
-- **Security improvements** in handling sensitive data within `lib/security.sh`
-- **DOD-standard memory wiping** for secure data cleanup
-- **Configurable security levels** (low, medium, high)
-- **Memory sanitization** on process exit
-- **Secure variable tracking** for sensitive data
-- **Automated security testing** with comprehensive test suite
+## Contributing
 
-## 🤝 Contributing
-We welcome contributions! Here's how you can help:
-1. **Fork the repository**
-2. **Create a feature branch**: `git checkout -b feature/amazing-feature`
-3. **Make your changes**
-4. **Test thoroughly**: Ensure all functionality works as expected
-5. **Commit your changes**: `git commit -m 'Add amazing feature'`
-6. **Push to the branch**: `git push origin feature/amazing-feature`
-7. **Open a Pull Request**
+Contributions are welcome, whether they fix bugs, add features or make
+macOS work.
 
-### Code Style Guidelines
-- **Bash best practices**: Follow shell scripting conventions
-- **Error handling**: Implement proper error handling
-- **Documentation**: Comment complex functions
-- **Security**: Never expose sensitive information
+1. Fork the repository and create a branch: `git checkout -b feature/your-idea`
+2. Make your changes and run `shellcheck` on the scripts you touched.
+3. Test the flows you changed (a throwaway `SVM_HOME=$(mktemp -d)` keeps
+   your real vaults out of it).
+4. Add a line under `## [Unreleased]` in `CHANGELOG.md`.
+5. Open a pull request.
 
-## 📄 License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Guidelines: follow the existing style (output goes through `lib/ui.sh`),
+handle errors without exiting the menu, and never print, log or pass a
+secret on a command line.
 
-<p align="center"><b>Made with ❤️ for the DevOps community</b></p>
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+<p align="center">Made with ❤️ for everyone who has ever typed a password into the wrong terminal.</p>
