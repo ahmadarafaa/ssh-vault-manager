@@ -3,11 +3,12 @@
 # ============================================================================
 # CONFIGURATION MODULE
 # ============================================================================
+# Global settings and state shared by all modules: version, default vault
+# settings, data and temp directories, counters.
+# ============================================================================
 
-# Version: the VERSION file at the project root is the single source.
-# It holds a plain "X.Y.Z" (a leading "v" is tolerated). Releases update it
-# with scripts/release.sh; install.sh/update.sh record build details in
-# BUILD_INFO next to it (shown by `svm --version`).
+# The VERSION file at the project root holds the version as "X.Y.Z"
+# (scripts/release.sh updates it). A leading "v" is tolerated.
 read_version_file() {
     local version_file="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/VERSION"
     local v=""
@@ -18,17 +19,19 @@ read_version_file() {
     echo "${v:-unknown}"
 }
 
-# Set SVM version from the central VERSION file
 SVM_VERSION=$(read_version_file)
 export SVM_VERSION
 
-# Default configuration
+# Default vault settings. A vault's .svm.conf can override them (see
+# load_config in vault.sh). Some keys are stored and validated but not yet
+# used by any feature: PASSPHRASE_TIMEOUT, CACHE_ENABLED, SEARCH_CACHE_SIZE,
+# VERIFY_INTEGRITY, AUTO_BACKUP, BACKUP_RETENTION.
 declare -A CONFIG=(
     [SVM_VERSION]="$SVM_VERSION"
     [PBKDF2_ITERATIONS]=600000
     [CIPHER]="aes-256-cbc"
     [DIGEST]="sha512"
-    [VAULT_VERSION]="${SVM_VERSION%.*}"  # Use major.minor from SVM_VERSION
+    [VAULT_VERSION]="${SVM_VERSION%.*}"  # major.minor, written to vault headers
     [PASSPHRASE_TIMEOUT]=300
     [MAX_LOGIN_ATTEMPTS]=3
     [CONNECTION_TIMEOUT]=30
@@ -45,10 +48,9 @@ declare -A CONFIG=(
     [BACKUP_RETENTION]=5
 )
 
-# Data directory (vaults, logs, master passphrase verifier, temp fallback).
-# Default ~/.svm; override with SVM_HOME. SVM_CONFIG_DIR is accepted as the
-# older, previously documented name. Relative paths are resolved against the
-# directory svm was started from; "~" is expanded.
+# Data directory: SVM_HOME, else the older SVM_CONFIG_DIR, else ~/.svm.
+# "~" is expanded and relative paths are resolved against the current
+# directory. / and $HOME itself are refused.
 svm_resolve_home() {
     local dir="${SVM_HOME:-${SVM_CONFIG_DIR:-$HOME/.svm}}"
     dir="${dir/#\~/$HOME}"
@@ -61,7 +63,7 @@ svm_resolve_home() {
     echo "$dir"
 }
 
-# Vault management variables
+# Paths and state of the selected vault (set by init_file_paths)
 base_vault_dir="$(svm_resolve_home)" || exit 1
 SVM_HOME="$base_vault_dir"
 export SVM_HOME
@@ -75,12 +77,12 @@ tmp_servers_file=""
 passphrase=""
 session_active=false
 
-# Session management
+# Session start time, also used as the session id in the security log
 declare -g SESSION_START=$(date +%s)
 declare -g PASSPHRASE_TIMESTAMP=0
 declare -A VAULT_CACHE=()
 
-# Colors
+# Placeholder colors; lib/ui.sh replaces them (or clears them when colors are off)
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
@@ -89,7 +91,7 @@ MAGENTA='\033[0;35m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-# Statistics
+# Counters for this session (shown by Statistics, saved to the vault's .stats)
 declare -A STATS=(
     [connections_attempted]=0
     [connections_successful]=0
@@ -97,7 +99,7 @@ declare -A STATS=(
     [vault_operations]=0
 )
 
-# Master passphrase management
+# Master passphrase
 master_check_file="$base_vault_dir/.master_check"  # PBKDF2 verifier (current)
 master_hash_file="$base_vault_dir/.master_hash"    # legacy SHA-256, migrated on login
 master_passphrase=""
@@ -105,11 +107,11 @@ master_passphrase=""
 # Persisted failed-login counter (see check_rate_limit)
 login_attempts_file="$base_vault_dir/.login_attempts"
 
-# Temp directory for decrypted vault data.
-# Prefer the per-user runtime dir (tmpfs, mode 700, owned by the user) and
-# fall back to a directory inside ~/.svm. Never a shared, predictable /tmp
-# path, which another local user could pre-create. Each session gets its own
-# subdirectory, so concurrent sessions do not delete each other's files.
+# Temp directory for decrypted vault data. Prefer the per-user runtime dir
+# (usually RAM, private to the user), else a folder in the data directory.
+# Never a shared, predictable /tmp path, which another user could pre-create.
+# Each session gets its own subdirectory, so sessions don't remove each
+# other's files.
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]]; then
     SVM_TEMP_BASE="$XDG_RUNTIME_DIR/svm"
 else
@@ -118,7 +120,8 @@ fi
 SVM_TEMP_DIR="$SVM_TEMP_BASE/session-$$"
 SVM_TEMP_PREFIX="svm-"
 
-# Rate limiting variables
+# Lockouts. The master passphrase allows 3 tries per run (encryption.sh);
+# max_attempts counts failures across runs before the lockout starts.
 declare -A RATE_LIMITS=(
     [login_attempts]=0
     [last_attempt]=0
@@ -130,18 +133,5 @@ declare -A RATE_LIMITS=(
     [search_lockout_duration]=60  # 1 minute
 )
 
-# Performance monitoring
-declare -A PERFORMANCE_STATS=(
-    [start_time]=$(date +%s)
-    [operations]=0
-    [cache_hits]=0
-    [cache_misses]=0
-)
-
-# Command caching for frequently used commands
-declare -A COMMAND_CACHE=()
-declare -A COMMAND_CACHE_TIMESTAMP=()
-CACHE_TIMEOUT=300  # 5 minutes
-
-# Cleanup flag
+# Set by cleanup() so it runs only once
 CLEANED_UP=false 

@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Colour is disabled automatically when output is not a terminal, or when `NO_COLOR` or `SVM_NO_COLOR` is set (`SVM_NO_COLOR` was documented before but had no effect).
 - Main menu: "Show configuration" is now `?` (`10` still works); the vault menu's "Back" is `b` (`0` still works).
 - Servers can be chosen by number or by name when connecting, modifying or removing.
+- `install.sh` and `uninstall.sh` rewritten in the same style as svm (no debug lines or emojis, colour only on a terminal), with a short plan shown before any change.
+- `svm-uninstall` keeps vaults unless `--backup` or `--delete-data` is given or chosen. `--force` (now also `--yes`) only skips the questions; it used to delete all vaults.
+- The installer checks for bash 4+ and OpenSSL with PBKDF2 and reports missing optional tools (`sshpass`, `git`).
+- `install.sh --restore DIR` restores a backup made by `svm-uninstall`.
+- README rewritten: it now describes only features that exist, uses the real menu keys, and adds Requirements, command-line usage and an honest Security section. The version badge follows the latest GitHub release, and macOS is no longer listed as supported (it needs GNU `stat`).
+- Removed the stale `svm-uninstall` file from the repository root (the installer generates this command) and the unused `lib/validation.sh` and `lib/version_check.sh` (never loaded).
+- Removed about 200 lines of code that was never called: the `fast_*` helpers, performance tracking, the command cache, unused "security levels", `secure_clear`, `safe_execute`, `validate_secure_config`, `verify_vault_integrity` and the `--verify-passphrase` option.
+- Code comments reviewed: shorter, accurate, and no longer claim things the code does not do (e.g. "DOD-style memory overwriting").
 
 ### Added
 - `svm --cleanup` wipes temporary files left by sessions that could not clean up (e.g. `kill -9`), without asking for the passphrase.
@@ -56,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` reads the passphrase the same way as `svm` (previously a passphrase containing `\` could not be verified).
 - Exit cleanup no longer aborts halfway after a failed SSH connection (a bare `return` inside the EXIT trap propagated the SSH exit status under `set -e`).
 - Global search connections now use the same safe SSH options as the other connection paths.
+- `svm-uninstall` no longer overwrites (shreds) its own script while running it.
+- Reinstalling no longer resets the active vault to `default` or adds a duplicate registry entry.
+- `svm-update` and `svm-uninstall` find an installation made with a custom `--install-dir` or `--wrapper`.
+- Installer and uninstaller colours no longer print as raw `\033[...]` text on systems where `sh` is bash.
+- `svm-uninstall --help` no longer asks for the master passphrase, and uninstalling works when svm was never started.
+- A Ctrl+C at the uninstaller's passphrase prompt no longer leaves the terminal with typing invisible.
+- `--data-dir`, `--install-dir`, `--wrapper` and `--backup` without a value give a clear error instead of crashing.
+- Plain text import no longer drops the first server of a list that has no header line.
+- Plain text import no longer misreads the file when several lines are pasted at the prompts.
 
 ## [2.1.2] - 2025-07-09
 ### Added

@@ -3,6 +3,9 @@
 # ============================================================================
 # UTILITIES MODULE
 # ============================================================================
+# Server record format and password encoding, connection log, statistics,
+# exit cleanup, version output, banner and small shared helpers.
+# ============================================================================
 
 # ============================================================================
 # SERVER RECORD FORMAT
@@ -86,7 +89,7 @@ normalize_server_line() {
         "$pass" "${SERVER_FIELDS[4]}" "${SERVER_FIELDS[5]}" "${SERVER_FIELDS[6]}"
 }
 
-# Initialize file paths
+# Set the file paths of the selected vault ($vault) and create its temp file
 init_file_paths() {
     servers_file="$vault/${CONFIG[VAULT_NAME]}"
     config_file="$vault/${CONFIG[CONFIG_NAME]}"
@@ -98,14 +101,16 @@ init_file_paths() {
     fi
 }
 
-# Enhanced logging function
+# Append an entry to the vault's connection log; keeps it under
+# CONFIG[LOG_MAX_LINES] by dropping the older half when it grows past that.
+# Usage: log_event <TYPE> <message> [server info]
 log_event() {
     local event_type="$1"
     local message="$2"
     local server_info="${3:-}"
     local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     local session_id="${SESSION_START}"
-    # Prevent logging if log_file is empty or its directory does not exist
+    # No vault selected: nothing to log to.
     # Explicit 0: a bare `return` inside the EXIT trap returns the status of the
     # command that triggered the trap, which aborts cleanup under `set -e`.
     if [[ -z "$log_file" || ! -d "$(dirname "$log_file")" ]]; then
@@ -114,7 +119,6 @@ log_event() {
     local log_entry="[$timestamp] [SID:$session_id] [$event_type] $message"
     [[ -n "$server_info" ]] && log_entry="$log_entry [$server_info]"
     echo "$log_entry" >> "$log_file"
-    # Rotate log if too large
     if [[ -f "$log_file" ]]; then
         local line_count=$(wc -l < "$log_file")
         if [[ $line_count -gt ${CONFIG[LOG_MAX_LINES]} ]]; then
@@ -124,10 +128,9 @@ log_event() {
     fi
 }
 
-# Save statistics
+# Append this session's counters to the vault's .stats file (on exit)
 save_statistics() {
     local stats_file="$vault/.stats"
-    # Prevent saving if the vault directory does not exist or vault is empty or '/'
     if [[ -z "$vault" || "$vault" == "/" || ! -d "$vault" ]]; then
         return 0  # explicit, see log_event
     fi
@@ -141,7 +144,7 @@ save_statistics() {
     } >> "$stats_file"
 }
 
-# Display statistics
+# Print this session's counters and the vault's history from .stats
 show_statistics() {
     local stats_file="$vault/.stats"
     ui_section "Statistics (this session)"
@@ -191,200 +194,15 @@ cleanup() {
     declare -gA VAULT_CACHE=()
     unset RATE_LIMITS
     declare -gA RATE_LIMITS=()
-    clear_command_cache >/dev/null 2>&1
 
     # 3. Bookkeeping and output (allowed to fail)
     log_security_event "SESSION_TERMINATED" "SVM session terminated" "INFO" 2>/dev/null
     save_statistics 2>/dev/null
     {
         echo
-        if [[ ${PERFORMANCE_STATS[operations]:-0} -gt 0 ]]; then
-            show_performance_stats
-        fi
         printf '%sSession closed, temporary files wiped.%s\n' "$DIM" "$NC"
     } 2>/dev/null
     exit 0
-}
-
-# Verify vault file integrity
-verify_vault_integrity() {
-    local vault_path="$1"
-    local vault_file="$vault_path/${CONFIG[VAULT_NAME]}"
-    
-    # Verify directory integrity
-    if ! verify_directory_integrity "$vault_path"; then
-        ui_err "Directory integrity check failed for: $vault_path"
-        return 1
-    fi
-    
-    # If vault file exists, verify its integrity
-    if [[ -f "$vault_file" ]]; then
-        if ! verify_file_ownership "$vault_file"; then
-            ui_err "File ownership check failed for: $vault_file"
-            return 1
-        fi
-        
-        if ! verify_file_permissions "$vault_file"; then
-            ui_err "File permission check failed for: $vault_file"
-            return 1
-        fi
-    fi
-    
-    return 0
-}
-
-# ============================================================================
-# PERFORMANCE OPTIMIZATION
-# ============================================================================
-
-# Clear command cache
-clear_command_cache() {
-    COMMAND_CACHE=()
-    COMMAND_CACHE_TIMESTAMP=()
-}
-
-# Optimized file operations using built-ins
-fast_file_read() {
-    local file="$1"
-    local max_lines="${2:-1000}"
-    
-    if [[ ! -f "$file" ]]; then
-        return 1
-    fi
-    
-    # Use built-in read for better performance
-    local lines=()
-    local line_count=0
-    
-    while IFS= read -r line && [[ $line_count -lt $max_lines ]]; do
-        lines+=("$line")
-        ((line_count++))
-    done < "$file"
-    
-    printf '%s\n' "${lines[@]}"
-}
-
-# Optimized grep with caching
-fast_grep() {
-    local pattern="$1"
-    local file="$2"
-    local cache_key="grep_$(echo "$pattern:$file" | sha256sum | awk '{print $1}')"
-    local current_time=$(date +%s)
-    
-    # Check cache first
-    if [[ -n "${COMMAND_CACHE[$cache_key]:-}" ]] && \
-       [[ $((current_time - ${COMMAND_CACHE_TIMESTAMP[$cache_key]:-0})) -lt $CACHE_TIMEOUT ]]; then
-        echo "${COMMAND_CACHE[$cache_key]}"
-        return 0
-    fi
-    
-    # Use optimized grep with early exit
-    local result
-    result=$(grep -m 1000 "$pattern" "$file" 2>/dev/null)
-    local exit_code=$?
-    
-    if [[ $exit_code -eq 0 || $exit_code -eq 1 ]]; then
-        COMMAND_CACHE["$cache_key"]="$result"
-        COMMAND_CACHE_TIMESTAMP["$cache_key"]="$current_time"
-        echo "$result"
-    fi
-    
-    return $exit_code
-}
-
-# Optimized server counting
-fast_server_count() {
-    local file="$1"
-    
-    if [[ ! -f "$file" ]]; then
-        echo "0"
-        return 0
-    fi
-    
-    # Use wc -l for fast line counting
-    local count=$(wc -l < "$file" 2>/dev/null | tr -d ' ')
-    count=${count:-0}
-    
-    # Ensure it's numeric
-    if [[ "$count" =~ ^[0-9]+$ ]]; then
-        echo "$count"
-    else
-        echo "0"
-    fi
-}
-
-# Optimized array operations
-fast_array_search() {
-    local search_term="$1"
-    shift
-    local array=("$@")
-    
-    # Use built-in array operations
-    for element in "${array[@]}"; do
-        if [[ "$element" == *"$search_term"* ]]; then
-            echo "$element"
-            return 0
-        fi
-    done
-    
-    return 1
-}
-
-# Optimized string operations
-fast_string_replace() {
-    local string="$1"
-    local search="$2"
-    local replace="$3"
-    
-    # Use built-in parameter expansion for better performance
-    echo "${string//$search/$replace}"
-}
-
-# Optimized directory listing
-fast_dir_list() {
-    local dir="$1"
-    local pattern="${2:-*}"
-    
-    if [[ ! -d "$dir" ]]; then
-        return 1
-    fi
-    
-    # Use built-in globbing for better performance
-    local files=()
-    for file in "$dir"/$pattern; do
-        [[ -e "$file" ]] && files+=("$(basename "$file")")
-    done
-    
-    printf '%s\n' "${files[@]}"
-}
-
-# Track performance
-track_performance() {
-    local operation="$1"
-    PERFORMANCE_STATS[operations]=$((${PERFORMANCE_STATS[operations]} + 1))
-    log_event "PERFORMANCE" "Operation: $operation, Total: ${PERFORMANCE_STATS[operations]}"
-}
-
-# Show performance statistics
-show_performance_stats() {
-    local end_time=$(date +%s)
-    local duration=$((end_time - ${PERFORMANCE_STATS[start_time]}))
-    
-    ui_section "Performance"
-    ui_kv "Duration" "${duration}s" 18
-    ui_kv "Operations" "${PERFORMANCE_STATS[operations]}" 18
-    ui_kv "Cache hits" "${PERFORMANCE_STATS[cache_hits]}" 18
-    ui_kv "Cache misses" "${PERFORMANCE_STATS[cache_misses]}" 18
-
-    if [[ ${PERFORMANCE_STATS[operations]} -gt 0 ]]; then
-        local ops_per_sec=$(echo "scale=2; ${PERFORMANCE_STATS[operations]} / $duration" | bc 2>/dev/null || echo "0")
-        ui_kv "Operations/sec" "$ops_per_sec" 18
-    fi
-
-    if [[ $((${PERFORMANCE_STATS[cache_hits]} + ${PERFORMANCE_STATS[cache_misses]})) -gt 0 ]]; then
-        local cache_hit_rate=$(echo "scale=1; ${PERFORMANCE_STATS[cache_hits]} * 100 / (${PERFORMANCE_STATS[cache_hits]} + ${PERFORMANCE_STATS[cache_misses]})" | bc 2>/dev/null || echo "0")
-        ui_kv "Cache hit rate" "${cache_hit_rate}%" 18
-    fi
 }
 
 # svm --version: the version plus where this copy came from.
@@ -427,7 +245,7 @@ banner() {
     fi
 }
 
-# Continue or exit helper
+# Pause after an action: Enter returns to the menu, q quits
 continue_or_exit() {
     echo
     read -r -p "${DIM}Press Enter to continue, q to quit${NC} " choice
@@ -436,7 +254,7 @@ continue_or_exit() {
     fi
 }
 
-# Continue or exit helper for vault menu
+# Same, for the vault menu
 continue_or_exit_vault_menu() {
     echo
     read -r -p "${DIM}Press Enter to continue, q to quit${NC} " choice

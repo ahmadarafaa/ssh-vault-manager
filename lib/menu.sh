@@ -3,11 +3,14 @@
 # ============================================================================
 # MENU MODULE
 # ============================================================================
+# The main and vault menus, plus vault import and export.
+# ============================================================================
 
-# Ensure SVM_LAUNCH_DIR is set
+# Directory svm was started from; relative import/export paths use it
 : "${SVM_LAUNCH_DIR:=$PWD}"
 
-# Add these at the top of the file, before any function definitions
+# Bordered table for plain text exports (the format import_vault reads back).
+# Both helpers use col_count and col_widths set by the caller.
 print_separator() {
     printf "+"
     for ((i=0; i<col_count; i++)); do
@@ -15,8 +18,8 @@ print_separator() {
     done
     printf "\n"
 }
-# Rows are joined with the unit separator (\x1f), not "|", because a decoded
-# password may contain "|".
+# One row; fields are joined with \x1f, not "|", because a decoded
+# password may contain "|"
 print_row() {
     if [[ -z "$1" ]]; then
         echo "[DEBUG] print_row called with empty argument, skipping" >&2
@@ -92,7 +95,8 @@ show_health_check() {
     ui_ok "Total vaults       $vault_count"
 }
 
-# Main menu
+# Main menu loop. A failed action prints its error and returns here;
+# only q (or Ctrl+C) quits.
 show_menu() {
     local show_menu_header=true
     session_active=true
@@ -143,7 +147,8 @@ show_menu() {
     done
 }
 
-# Add export_vault function
+# Export the current vault as an encrypted file (with a new password) or,
+# after an explicit "yes", as a plain text table with real passwords
 export_vault() {
     if [[ -z "$current_vault_name" ]]; then
         ui_err "No vault selected. Please use 'V' to select a vault first."
@@ -182,13 +187,11 @@ export_vault() {
             continue_or_exit
             return
         fi
-        # Remove all debug lines and od -c from the plain text export path
-        # Only keep user-facing messages and export logic
+        # Rows with decoded passwords, then column widths
         local us=$'\x1f'
         vault_lines=("Name${us}IP${us}Username${us}Password${us}Port${us}Group${us}AdditionalInfo")
         while IFS= read -r line || [[ -n $line ]]; do
             [[ -z "$line" ]] && continue
-            # Show the real password in the export
             split_server_line "$line"
             SERVER_FIELDS[3]=$(decode_password "${SERVER_FIELDS[3]:-}")
             vault_lines+=("$(IFS="$us"; printf '%s' "${SERVER_FIELDS[*]}")")
@@ -205,7 +208,7 @@ export_vault() {
                 [[ ${#fields[$i]} -gt ${col_widths[$i]} ]] && col_widths[$i]=${#fields[$i]}
             done
         done
-        # Set default export directory and prompt for destination
+        # Destination: Enter for exported-vaults/ in the data directory
         export_dir="$base_vault_dir/exported-vaults"
         mkdir -p "$export_dir"
         default_dest="$export_dir/${current_vault_name}_vault_export_$(date +%Y%m%d_%H%M%S).txt"
@@ -242,7 +245,6 @@ export_vault() {
         shred -zfu "$temp_file" 2>/dev/null
         return
     else
-        # Export as encrypted file with new password
         local export_pass1 export_pass2
         local max_attempts=3
         local attempt=1
@@ -269,7 +271,6 @@ export_vault() {
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
-        # Set default export directory and prompt for destination
         export_dir="$base_vault_dir/exported-vaults"
         mkdir -p "$export_dir"
         default_dest="$export_dir/${current_vault_name}_vault_export_$(date +%Y%m%d_%H%M%S).enc"
@@ -295,7 +296,10 @@ export_vault() {
     fi
 }
 
-# Add import_vault function
+# Import a vault from an encrypted export or a plain text file (a bordered
+# table from export_vault, or raw name|ip|user|password|port|group|info lines
+# after a header line). The result is encrypted with the master passphrase
+# and selected.
 import_vault() {
     ui_section "Import vault"
     echo
@@ -309,14 +313,12 @@ import_vault() {
     local temp_file
     local vault_name
     
-    # Prompt for import file
     read -e -p "  File to import: " import_file
     if [[ -z "$import_file" ]]; then
         ui_err "Import file path cannot be empty."
         return
     fi
     
-    # Resolve the import file path
     import_file="${import_file/#\~/$HOME}"
     if [[ "$import_file" == /* ]]; then
         import_file="$(realpath -m -- "$import_file")"
@@ -324,20 +326,17 @@ import_vault() {
         import_file="$(realpath -m -- "$SVM_LAUNCH_DIR/$import_file")"
     fi
     
-    # Check if file exists
     if [[ ! -f "$import_file" ]]; then
         ui_err "Import file not found: $import_file"
         return
     fi
     
-    # Prompt for vault name
     ui_ask "New vault name"; read -r vault_name
     if [[ -z "$vault_name" ]]; then
         ui_err "Vault name cannot be empty."
         return
     fi
     
-    # Check if vault already exists
     local vault_dir="$vaults_dir/$vault_name"
     if [[ -d "$vault_dir" ]]; then
         ui_warn "Vault '$vault_name' already exists."
@@ -348,14 +347,11 @@ import_vault() {
         fi
     fi
     
-    # Create vault directory
     mkdir -p "$vault_dir"
     
     if [[ "$import_type" == "1" ]]; then
-        # Import from encrypted file
         ui_section "Import from encrypted file"
         
-        # Prompt for password
         local import_pass
         ui_ask "File password"; read -rs import_pass; echo
         
@@ -364,10 +360,8 @@ import_vault() {
             return
         fi
         
-        # Create temporary file for decryption
         temp_file="$(create_svm_temp_file 'import')"
         
-        # Try to decrypt the import file
         passphrase="$import_pass"
         if ! decrypt_vault "$import_file" "$temp_file"; then
             ui_err "Failed to decrypt import file. Check the password."
@@ -375,21 +369,18 @@ import_vault() {
             return
         fi
         
-        # Validate the decrypted content
         if ! validate_vault_format "$temp_file"; then
             ui_err "Invalid vault format in decrypted import file."
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
         
-        # Encrypt with current master passphrase
+        # Re-encrypt with the master passphrase
         local vault_file="$vault_dir/.vault.enc"
         passphrase="$master_passphrase"
         if encrypt_vault "$temp_file" "$vault_file"; then
             ui_ok "Vault imported successfully to: $vault_name"
-            # Register vault in registry
             echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
-            # Set as current vault
             current_vault_name="$vault_name"
             vault="$vault_dir"
             echo "$vault_name" > "$base_vault_dir/.current_vault"
@@ -401,17 +392,17 @@ import_vault() {
         shred -zfu "$temp_file" 2>/dev/null
         
     else
-        # Import from plain text file
         ui_section "Import from plain text file"
         
-        # Check if it's beautified table format
+        # head, not read: after a `read -e` prompt, bash can hand keystrokes
+        # typed (or pasted) ahead to the next `read`, even one reading a file
         local first_line
-        read -r first_line < "$import_file"
+        first_line=$(head -n 1 -- "$import_file")
         local temp_converted_file
         local final_import_file="$import_file"
         
         if [[ "$first_line" =~ ^\+.*\+$ ]]; then
-            # Convert beautified table to raw format
+            # A bordered table: turn it into raw lines first
             temp_converted_file="$(create_svm_temp_file 'convert')"
             if convert_table_to_raw "$import_file" "$temp_converted_file"; then
                 final_import_file="$temp_converted_file"
@@ -422,32 +413,28 @@ import_vault() {
             fi
         fi
         
-        # Validate the plain text format
         if ! validate_vault_format "$final_import_file"; then
             ui_err "Invalid vault format in import file."
             [[ -f "$temp_converted_file" ]] && shred -zfu "$temp_converted_file" 2>/dev/null
             return
         fi
         
-        # Create a clean temporary file without the header line
         local clean_import_file="$(create_svm_temp_file 'clean')"
         
-        # Skip the first line (header) when importing, and store each record
-        # with an encoded password (plain text files contain real passwords)
+        # Skip the header line (if there is one) and store passwords encoded;
+        # the file has them in plain text
         local import_line
         while IFS= read -r import_line || [[ -n "$import_line" ]]; do
             [[ -z "$import_line" ]] && continue
+            [[ "${import_line,,}" == name\|ip\|username\|* ]] && continue
             normalize_server_line "$import_line"
-        done < <(tail -n +2 "$final_import_file") > "$clean_import_file"
+        done < "$final_import_file" > "$clean_import_file"
         
-        # Encrypt with current master passphrase
         local vault_file="$vault_dir/.vault.enc"
         passphrase="$master_passphrase"
         if encrypt_vault "$clean_import_file" "$vault_file"; then
             ui_ok "Vault imported successfully to: $vault_name"
-            # Register vault in registry
             echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
-            # Set as current vault
             current_vault_name="$vault_name"
             vault="$vault_dir"
             echo "$vault_name" > "$base_vault_dir/.current_vault"
@@ -456,7 +443,6 @@ import_vault() {
             ui_err "Failed to import vault."
         fi
         
-        # Clean up temporary files
         [[ -f "$temp_converted_file" ]] && shred -zfu "$temp_converted_file" 2>/dev/null
         [[ -f "$clean_import_file" ]] && shred -zfu "$clean_import_file" 2>/dev/null
     fi
@@ -464,32 +450,27 @@ import_vault() {
     return
 }
 
-# Helper function to validate vault format
+# Return 0 if a file looks like an importable server list: the standard
+# header, a first line with at least 5 "|", or a bordered table
 validate_vault_format() {
     local file="$1"
     local first_line
     
-    # Check if file exists and is readable
     if [[ ! -r "$file" ]]; then
         return 1
     fi
     
-    # Read first line
-    read -r first_line < "$file"
+    first_line=$(head -n 1 -- "$file")   # head: see import_vault
     
-    # Check if it's a valid header (contains pipe-separated fields)
-    # The format should be: Name|IP|Username|Password|Port|Group|AdditionalInfo
     if [[ "$first_line" == "Name|IP|Username|Password|Port|Group|AdditionalInfo" ]]; then
         return 0
     fi
     
-    # Check if it contains pipe-separated values (at least 5 fields)
     local pipe_count=$(echo "$first_line" | tr -cd '|' | wc -c)
     if [[ $pipe_count -ge 5 ]]; then
         return 0
     fi
     
-    # Check if it's a beautified ASCII table format (starts with +---)
     if [[ "$first_line" =~ ^\+.*\+$ ]]; then
         return 0
     fi
@@ -497,15 +478,15 @@ validate_vault_format() {
     return 1
 }
 
-# Helper function to convert beautified table to raw format
+# Turn a bordered table (from a plain text export) into raw records with a
+# header line. Usage: convert_table_to_raw <table file> <output file>
 convert_table_to_raw() {
     local input_file="$1"
     local output_file="$2"
 
-    # Write header
     echo "Name|IP|Username|Password|Port|Group|AdditionalInfo" > "$output_file"
     
-    # Process the file: extract only data rows, skip headers and separators
+    # Data rows only: no border lines, no header row
     grep "^|" "$input_file" | \
         grep -v -i "name.*ip.*username" | \
         grep -v "^\+\-" | \
@@ -527,13 +508,12 @@ convert_table_to_raw() {
                 cell="${cell%"${cell##*[! ]}"}"           # trailing padding
                 cells+=("$cell")
             done
-            # Skip the header row
             [[ "${cells[0]}" =~ ^[Nn]ame$ ]] && continue
             (IFS='|'; printf '%s\n' "${cells[*]}")
         done >> "$output_file"
 }
 
-# Vault management menu
+# Vault management menu loop (b returns to the main menu)
 show_vault_menu() {
     local show_menu_header=true
     while true; do

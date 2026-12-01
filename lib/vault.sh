@@ -3,12 +3,15 @@
 # ============================================================================
 # VAULT MANAGEMENT MODULE
 # ============================================================================
+# Creating, listing, selecting, renaming and deleting vaults, per-vault
+# settings, and the search across all vaults. Each vault is a folder in
+# vaults/ holding .vault.enc, .svm.conf, .connection.log and .stats; the
+# list of vaults is kept in .vault_registry.
+# ============================================================================
 
-# Use the version from config.sh (SVM_VERSION)
-
-# Initialize vault management system
+# Create the data folders and registry, and register vault folders that are
+# missing from the registry
 init_vault_system() {
-    # Create base directories
     if ! secure_directory_operation "create" "$base_vault_dir"; then
         ui_err "Failed to create secure base directory."
         return 1
@@ -19,26 +22,23 @@ init_vault_system() {
         return 1
     fi
     
-    # Create vault registry file
     local vault_registry="$base_vault_dir/.vault_registry"
     if [[ ! -f "$vault_registry" ]]; then
         touch "$vault_registry"
         chmod 600 "$vault_registry"
         
-        # Verify file integrity
         if ! verify_file_ownership "$vault_registry" || ! verify_file_permissions "$vault_registry"; then
             ui_err "Failed to create secure vault registry."
             return 1
         fi
     fi
     
-    # Register any existing vaults that aren't in the registry
     register_existing_vaults
     
     log_security_event "VAULT_SYSTEM_INITIALIZED" "Vault management system initialized securely" "INFO"
 }
 
-# Load current vault from indicator file
+# Select the vault named in .current_vault (the one used last); 1 if none
 load_current_vault() {
     local current_vault_file="$base_vault_dir/.current_vault"
     if [[ -f "$current_vault_file" ]]; then
@@ -52,16 +52,14 @@ load_current_vault() {
     return 1
 }
 
-# Register existing vaults in registry
+# Add vault folders that are not yet in .vault_registry
 register_existing_vaults() {
     local vault_registry="$base_vault_dir/.vault_registry"
     
-    # Check if vaults directory exists
     if [[ ! -d "$vaults_dir" ]]; then
         return 0
     fi
     
-    # Get list of existing vaults
     local existing_vaults=()
     for vault_path in "$vaults_dir"/*; do
         if [[ -d "$vault_path" ]]; then
@@ -70,10 +68,8 @@ register_existing_vaults() {
         fi
     done
     
-    # Check which vaults are not in registry
     for vault_name in "${existing_vaults[@]}"; do
         if ! grep -q "^$vault_name|" "$vault_registry" 2>/dev/null; then
-            # Register the vault
             echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$vault_registry"
             log_event "VAULT_REGISTERED" "Existing vault registered: $vault_name"
         fi
@@ -90,15 +86,13 @@ _vault_line() {
     printf '  %s %3s  %-20s  %s%s%s\n' "$marker" "$1" "$2" "$DIM" "$3" "$NC"
 }
 
-# Load configuration file
+# Read the vault's .svm.conf (KEY=value lines, quotes stripped) into CONFIG
 load_config() {
     if [[ -f "$config_file" ]]; then
         while IFS='=' read -r key value; do
-            # Skip comments and empty lines
             [[ "$key" =~ ^[[:space:]]*# ]] && continue
             [[ -z "$key" ]] && continue
             
-            # Remove quotes from value
             value=$(echo "$value" | sed 's/^["'\'']//' | sed 's/["'\'']$//')
             CONFIG["$key"]="$value"
         done < "$config_file"
@@ -107,7 +101,7 @@ load_config() {
     fi
 }
 
-# Save default configuration
+# Write the vault's .svm.conf with the default settings, unless it exists
 save_default_config() {
     if [[ ! -f "$config_file" ]]; then
         cat > "$config_file" << EOF
@@ -129,7 +123,7 @@ EOF
     fi
 }
 
-# List all available vaults
+# List all vaults with their server counts (decrypts each one to count)
 list_vaults() {
     ui_section "Vaults"
     
@@ -148,26 +142,20 @@ list_vaults() {
             local server_count=0
             local status="Empty"
             
-            # Get actual server count if vault exists and has content
             if [[ -f "$vault_file" ]]; then
-                # Use safer file size checking
                 local file_size=0
                 if [[ -r "$vault_file" ]]; then
                     file_size=$(wc -c < "$vault_file" 2>/dev/null || echo 0)
                 fi
                 
-                # Always attempt to decrypt if file exists (remove size threshold)
                 if [[ $file_size -gt 0 ]]; then
-                    # Vault has content, try to decrypt and count actual servers
                     local temp_file=$(create_svm_temp_file 'vault_count')
                     
-                    # Try to decrypt with available passphrase
                     if [[ -n "$master_passphrase" ]]; then
                         local saved_passphrase="$passphrase"
                         passphrase="$master_passphrase"
                         
                         if decrypt_vault "$vault_file" "$temp_file" 2>/dev/null; then
-                            # Count non-empty, non-comment lines
                             server_count=$(grep -v '^#' "$temp_file" 2>/dev/null | grep -v '^[[:space:]]*$' | wc -l || echo 0)
                             server_count=$(echo "$server_count" | tr -d ' ')
                             
@@ -177,7 +165,7 @@ list_vaults() {
                                 status="Empty"
                             fi
                         else
-                            # Decryption failed, use file size estimation as fallback
+                            # Can't decrypt: guess roughly 150 bytes per server
                             server_count=$((file_size / 150))
                             if [[ $server_count -gt 0 ]]; then
                                 status="Encrypted"
@@ -186,13 +174,9 @@ list_vaults() {
                             fi
                         fi
                         
-                        # Restore previous passphrase
                         passphrase="$saved_passphrase"
-                        
-                        # Clean up temp file
                         shred -zfu "$temp_file" 2>/dev/null || rm -f "$temp_file"
                     else
-                        # No passphrase available, use file size estimation
                         server_count=$((file_size / 150))
                         if [[ $server_count -gt 0 ]]; then
                             status="Encrypted"
@@ -206,7 +190,6 @@ list_vaults() {
                 fi
             fi
             
-            # Show vault info
             local detail
             case "$status" in
                 Active)            detail="$server_count server(s)" ;;
@@ -228,7 +211,8 @@ list_vaults() {
     return 0
 }
 
-# Create new vault
+# Ask for a name, create the vault with an empty encrypted server list and
+# select it
 create_vault() {
     ui_section "Create vault"
     echo
@@ -250,11 +234,9 @@ create_vault() {
         return 1
     fi
     
-    # Create vault directory
     mkdir -p "$vault_path"
     chmod 700 "$vault_path"
     
-    # Add to registry
     echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
     
     # Set as current vault
@@ -263,29 +245,23 @@ create_vault() {
     echo "$vault_name" > "$base_vault_dir/.current_vault"
     init_file_paths
     
-    # Load and save default configuration for this vault
     load_config
     save_default_config
     
-    # Create empty vault using master passphrase
     ui_info "Creating encrypted vault '$vault_name' with master passphrase..."
     
-    # Use master passphrase for vault encryption
     passphrase="$master_passphrase"
     PASSPHRASE_TIMESTAMP=$(date +%s)
     
-    # Create empty vault file
     touch "$tmp_servers_file"
     chmod 600 "$tmp_servers_file"
     
-    # Encrypt and save the empty vault
     if encrypt_vault "$tmp_servers_file" "$servers_file"; then
         ui_ok "Vault '$vault_name' created successfully and set as active."
         log_event "VAULT_CREATED" "New vault created: $vault_name"
         return 0
     else
         ui_err "Failed to create vault."
-        # Cleanup on failure
         rm -rf "$vault_path"
         sed -i "/^$vault_name|/d" "$base_vault_dir/.vault_registry" 2>/dev/null
         rm -f "$base_vault_dir/.current_vault"
@@ -295,7 +271,7 @@ create_vault() {
     fi
 }
 
-# Select vault
+# Choose the active vault from a numbered list
 select_vault() {
     ui_section "Select vault"
     
@@ -307,7 +283,7 @@ select_vault() {
         if [[ -d "$vault_path" ]]; then
             local vault_name=$(basename "$vault_path")
             
-            # Count servers in each vault for display (using same logic as list_vaults)
+            # Server counts, as in list_vaults
             local vault_file="$vault_path/${CONFIG[VAULT_NAME]}"
             local server_count=0
             local status="Empty"
@@ -319,7 +295,6 @@ select_vault() {
                 fi
                 
                 if [[ $file_size -gt 0 ]]; then
-                    # Try to decrypt and count servers (remove size threshold)
                     if [[ -n "$master_passphrase" ]]; then
                         local temp_file=$(create_svm_temp_file 'select_count')
                         local saved_passphrase="$passphrase"
@@ -330,7 +305,6 @@ select_vault() {
                             server_count=$(echo "$server_count" | tr -d ' ')
                             status="Active"
                         else
-                            # Fallback to estimation
                             server_count=$((file_size / 150))
                             status="Encrypted"
                         fi
@@ -338,14 +312,12 @@ select_vault() {
                         passphrase="$saved_passphrase"
                         shred -zfu "$temp_file" 2>/dev/null || rm -f "$temp_file"
                     else
-                        # No passphrase, use estimation
                         server_count=$((file_size / 150))
                         status="Encrypted"
                     fi
                 fi
             fi
 
-            # Show vault info with server count and current vault indicator
             _vault_line "$i" "$vault_name" "$server_count server(s)"
 
             vault_list+=("$vault_name")
@@ -381,7 +353,8 @@ select_vault() {
     return 0
 }
 
-# Delete vault
+# Delete a vault after typing its name to confirm. A copy of its encrypted
+# file is kept as <name>_backup_<date>.enc in the data directory.
 delete_vault() {
     ui_section "Delete vault"
     
@@ -393,7 +366,6 @@ delete_vault() {
         if [[ -d "$vault_path" ]]; then
             local vault_name=$(basename "$vault_path")
             
-            # Show vault info with indicator for current vault
             _vault_line "$i" "$vault_name" ""
 
             vault_list+=("$vault_name")
@@ -407,13 +379,13 @@ delete_vault() {
         return 1
     fi
     
-    # Give 3 attempts to enter a valid vault number
+    # 3 tries to enter a valid number
     local vault_num_attempts=0
     local max_vault_num_attempts=3
     local vault_num
     local valid_vault_num=false
     
-    # Temporarily disable exit on error to prevent premature exits
+    # set -e off here: ((n++)) from 0 and read at end of input return non-zero
     local original_e
     if [[ $- == *e* ]]; then
         set +e
@@ -421,11 +393,9 @@ delete_vault() {
     fi
     
     while [[ $vault_num_attempts -lt $max_vault_num_attempts ]]; do
-        # Use a more robust read command that handles signals better
         echo
         if ! read -r -p "  Vault # to delete ($((vault_num_attempts + 1))/$max_vault_num_attempts): " vault_num; then
             ui_info "Input cancelled. Returning to vault management menu."
-            # Restore original error handling
             [[ "$original_e" == "true" ]] && set -e
             return 0
         fi
@@ -439,14 +409,12 @@ delete_vault() {
                 ui_err "Invalid selection. Please try again."
             else
                 ui_warn "Maximum attempts reached. Returning to vault management menu."
-                # Restore original error handling
                 [[ "$original_e" == "true" ]] && set -e
                 return 0
             fi
         fi
     done
     
-    # Restore original error handling
     [[ "$original_e" == "true" ]] && set -e
     
     if [[ "$valid_vault_num" != "true" ]]; then
@@ -462,7 +430,7 @@ delete_vault() {
     local max_attempts=3
     local confirmation_successful=false
     
-    # Temporarily disable exit on error to prevent premature exits
+    # set -e off here: ((n++)) from 0 and read at end of input return non-zero
     local original_e_confirmation
     if [[ $- == *e* ]]; then
         set +e
@@ -470,10 +438,8 @@ delete_vault() {
     fi
     
     while [[ $attempts -lt $max_attempts ]]; do
-        # Use a more robust read command that handles signals better
         if ! read -r -p "  Type '$vault_to_delete' to confirm ($((attempts + 1))/$max_attempts): " confirmation; then
             ui_info "Input cancelled. Deletion cancelled."
-            # Restore original error handling
             [[ "$original_e_confirmation" == "true" ]] && set -e
             return 0
         fi
@@ -487,17 +453,14 @@ delete_vault() {
                 ui_err "Incorrect vault name. Please try again."
             else
                 ui_info "Maximum attempts reached. Deletion cancelled."
-                # Restore original error handling
                 [[ "$original_e_confirmation" == "true" ]] && set -e
                 return 0
             fi
         fi
     done
     
-    # Restore original error handling
     [[ "$original_e_confirmation" == "true" ]] && set -e
     
-    # Check if confirmation was successful
     if [[ "$confirmation_successful" == "true" ]]; then
         ui_ok "Confirmation successful. Proceeding with deletion..."
     else
@@ -505,7 +468,6 @@ delete_vault() {
         return 0
     fi
     
-    # Create backup before deletion
     local backup_file="$base_vault_dir/${vault_to_delete}_backup_$(date +%Y%m%d_%H%M%S).enc"
     local vault_servers_file="$vault_to_delete_path/${CONFIG[VAULT_NAME]}"
     if [[ -f "$vault_servers_file" ]]; then
@@ -513,13 +475,11 @@ delete_vault() {
         ui_ok "Backup created: $backup_file"
     fi
     
-    # Remove from registry
     sed -i "/^$vault_to_delete|/d" "$base_vault_dir/.vault_registry" 2>/dev/null
     
-    # Delete vault directory
     rm -rf "$vault_to_delete_path"
     
-    # Clear current vault if it was the deleted one
+    # Deleted the active vault: none is selected now
     if [[ "$vault_to_delete" == "$current_vault_name" ]]; then
         rm -f "$base_vault_dir/.current_vault"
         current_vault_name=""
@@ -533,7 +493,6 @@ delete_vault() {
     ui_ok "Vault '$vault_to_delete' deleted successfully."
     log_event "VAULT_DELETED" "Vault deleted: $vault_to_delete"
     
-    # Ask user if they want to return to menu or exit
     echo
     ui_menu_row 1 "Back to vault management"   2 "Quit"
     echo
@@ -554,7 +513,7 @@ delete_vault() {
     esac
 }
 
-# Rename vault
+# Rename a vault folder and its registry entry
 rename_vault() {
     ui_section "Rename vault"
     
@@ -581,13 +540,10 @@ rename_vault() {
         return 1
     fi
     
-    # Rename directory
     mv "$vault" "$new_vault_path"
     
-    # Update registry
     sed -i "s/^$current_vault_name|/$new_vault_name|/" "$base_vault_dir/.vault_registry" 2>/dev/null
     
-    # Update current vault reference
     current_vault_name="$new_vault_name"
     vault="$new_vault_path"
     echo "$new_vault_name" > "$base_vault_dir/.current_vault"
@@ -599,11 +555,11 @@ rename_vault() {
     return 0
 }
 
-# Show vault information
+# Show the details of a chosen vault: path, creation date, size, server
+# count, settings and log size
 show_vault_info() {
     ui_section "Vault information"
 
-    # List all vaults and prompt for selection
     if [[ ! -d "$vaults_dir" ]]; then
         ui_info "No vaults directory found. Use 'Create New Vault' to get started."
         return 1
@@ -655,7 +611,6 @@ show_vault_info() {
     if [[ -f "$vault_file" ]]; then
         local file_size=$(stat -c %s "$vault_file" 2>/dev/null || echo "0")
         ui_kv "Size" "$file_size bytes" 10
-        # Try to decrypt and count servers
         local temp_file=$(create_svm_temp_file 'info')
         passphrase="$master_passphrase"
         if decrypt_vault "$vault_file" "$temp_file" 2>/dev/null; then
@@ -688,7 +643,8 @@ show_vault_info() {
     return 0
 }
 
-# Auto-create default vault during runtime if none exists and user wants to add a server
+# Create and select a vault named "default" (used when adding a server while
+# no vault is selected)
 auto_create_default_vault() {
     local default_vault_name="default"
     local default_vault_path="$vaults_dir/$default_vault_name"
@@ -696,11 +652,9 @@ auto_create_default_vault() {
     ui_info "No vault is currently selected."
     ui_step "Creating a default vault"
     
-    # Create the default vault directory
     mkdir -p "$default_vault_path"
     chmod 700 "$default_vault_path"
     
-    # Add to vault registry
     echo "$default_vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
     
     # Set as current vault
@@ -709,22 +663,17 @@ auto_create_default_vault() {
     echo "$default_vault_name" > "$base_vault_dir/.current_vault"
     chmod 600 "$base_vault_dir/.current_vault"
     
-    # Initialize file paths
     init_file_paths
     
-    # Create and load default configuration
     save_default_config
     load_config
     
-    # Create empty vault file using master passphrase
     passphrase="$master_passphrase"
     PASSPHRASE_TIMESTAMP=$(date +%s)
     
-    # Create empty vault file
     touch "$tmp_servers_file"
     chmod 600 "$tmp_servers_file"
     
-    # Encrypt and save the empty vault
     if encrypt_vault "$tmp_servers_file" "$servers_file"; then
         ui_ok "Default vault '$default_vault_name' created and activated."
         log_event "VAULT_AUTO_CREATED" "Default vault auto-created: $default_vault_name"
@@ -735,7 +684,8 @@ auto_create_default_vault() {
     fi
 }
 
-# Search all vaults for a server name (case-insensitive) and connect automatically
+# Search every vault by name, IP or username (case-insensitive). One match
+# connects straight away; several are shown as a table to choose from.
 search_all_vaults() {
     local search_term="$1"
     local search_lc="${search_term,,}"    # lowercase for matching
@@ -750,17 +700,14 @@ search_all_vaults() {
         return 1
     }
 
-    # ── Make sure decrypt_vault has the passphrase it needs ─────────────────────
     passphrase="$master_passphrase"
 
-    # ── Scan each vault directory ───────────────────────────────────────────────
     for vault_path in "$vaults_dir"/*; do
         [[ ! -d "$vault_path" ]] && continue
         local vault_name=$(basename "$vault_path")
         local vault_file="$vault_path/${CONFIG[VAULT_NAME]}"
         [[ ! -f "$vault_file" ]] && continue
 
-        # decrypt to temp
         local tmp_file
         tmp_file=$(create_svm_temp_file 'search')
         if ! decrypt_vault "$vault_file" "$tmp_file" >/dev/null 2>&1; then
@@ -768,7 +715,6 @@ search_all_vaults() {
             continue
         fi
 
-        # collect any matching lines
         while IFS= read -r line; do
             [[ -z "$line" || "$line" =~ ^# ]] && continue
             IFS='|' read -r name ip username password port group info <<< "$line"
@@ -784,13 +730,12 @@ search_all_vaults() {
         shred -zfu "$tmp_file" 2>/dev/null || rm -f "$tmp_file"
     done
 
-    # ── No matches? ─────────────────────────────────────────────────────────────
     if ! $found_any; then
         ui_info "No servers match '$search_term' in any vault."
         return 1
     fi
 
-    # ── Single match → SSH immediately ─────────────────────────────────────────
+    # One match: connect right away
     if (( ${#found_servers[@]} == 1 )); then
         IFS='|' read -r name ip username password port group info <<< "${found_servers[0]}"
         vault_name="${found_vaults[0]}"
@@ -803,7 +748,7 @@ search_all_vaults() {
         return $?
     fi
 
-    # ── Multiple matches → table + selection ───────────────────────────────────
+    # Several: let the user choose
     echo
     local -a rows=()
     for i in "${!found_servers[@]}"; do

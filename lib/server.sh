@@ -3,6 +3,10 @@
 # ============================================================================
 # SERVER MANAGEMENT MODULE
 # ============================================================================
+# Adding, listing, searching, modifying and removing servers in the current
+# vault, and connecting to them. Works on the decrypted copy in
+# $tmp_servers_file; callers save it with save_vault.
+# ============================================================================
 
 # Open an SSH session using a stored password.
 #   - The password reaches sshpass through the SSHPASS environment variable
@@ -153,13 +157,12 @@ _ssh_failed() {  # <name>
     ui_hint "Check that the host is reachable, sshd is running and no firewall blocks the port"
 }
 
-# Add a new server to the vault
+# Ask for a new server's details and append it to $tmp_servers_file
 add_server() {
     ui_section "Add server"
     echo
     ui_label "Name"; read -r name
 
-    # IP validation loop
     while true; do
         ui_label "IP address"; read -r ip
         if [[ -z "$ip" ]]; then
@@ -182,7 +185,6 @@ add_server() {
     ui_label "Username" "root"; read -r username
     username="${username:-root}"
 
-    # Port validation loop
     while true; do
         ui_label "Port" "22"; read -r port
         port="${port:-22}"
@@ -201,7 +203,7 @@ add_server() {
     fi
 
     #
-    # ── Prevent duplicates ─────────────────────────────────────────────────────
+    # Refuse a duplicate IP or name
     #
     if [[ -f "$tmp_servers_file" ]]; then
         while IFS= read -r line; do
@@ -226,7 +228,7 @@ add_server() {
     fi
 
     #
-    # ── Append to vault and show success ────────────────────────────────────────
+    # Store it with the password encoded (see encode_password in utils.sh)
     #
     echo "$name|$ip|$username|$(encode_password "$password")|$port|$group|$additional_info" >> "$tmp_servers_file"
 
@@ -239,7 +241,7 @@ add_server() {
     return 0
 }
 
-# List servers in vault
+# Print the servers of the current vault as a table
 list_servers() {
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
         echo
@@ -261,7 +263,9 @@ list_servers() {
     ui_info "${#records[@]} server(s) in vault '$current_vault_name'"
 }
 
-# Search servers in current vault
+# Search the current vault by name, IP or username (case-insensitive).
+# With --no-prompt (svm --vault NAME TERM) the term comes from
+# $SEARCH_TERM_CLI and the user may connect to a result.
 search_servers() {
     local search_term=""
     local no_prompt=false
@@ -287,7 +291,6 @@ search_servers() {
         return 1
     fi
 
-    # Check rate limit for search
     if ! check_rate_limit "search"; then
         return 1
     fi
@@ -298,10 +301,8 @@ search_servers() {
     set +e
     while IFS= read -r line; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
-        # Parse the line to get individual fields
         IFS='|' read -r name ip username password port group info <<< "$line"
         
-        # Convert search term to lowercase for case-insensitive search
         search_term_lc="${search_term,,}"
         
         # Search in name, IP, and username fields
@@ -340,13 +341,10 @@ search_servers() {
             
             ui_step "Connecting to $name ($username@$ip:$port)"
             
-            # Update statistics
             STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
             
-            # Log connection attempt
             log_event "CONNECTION_ATTEMPT" "Connecting to $name ($ip) from per-vault search" "$name|$ip"
             
-            # Check if sshpass is available
             if ! command -v sshpass >/dev/null 2>&1; then
                 _ssh_missing_sshpass "$port" "$username" "$ip"
                 STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
@@ -354,7 +352,6 @@ search_servers() {
                 return 1
             fi
             
-            # Attempt SSH connection with stored password
             if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
                 ui_ok "Session with '$name' closed"
                 STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
@@ -375,12 +372,12 @@ search_servers() {
         fi
     fi
 
-    # Update rate limit
     update_rate_limit "search"
     return 0
 }
 
-# Connect to server
+# Pick a server from the current vault and connect. Exits svm when the SSH
+# session ends.
 connect() {
     ui_section "Connect"
 
@@ -390,7 +387,6 @@ connect() {
         return 0
     fi
 
-    # Show server list for selection
     local servers=()
     local line
     while IFS= read -r line; do
@@ -414,13 +410,11 @@ connect() {
 
     ui_step "Connecting to $name ($username@$ip:$port)"
 
-    # Update statistics
     STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
 
-    # Log connection attempt
     log_event "CONNECTION_ATTEMPT" "Attempting connection to $name ($ip)" "$name|$ip"
 
-    # Test connectivity first
+    # Fail fast with a clear message if the port does not answer
     if ! secure_network_operation "test_connectivity" "$ip" "$port" "${CONFIG[CONNECTION_TIMEOUT]}"; then
         ui_err "Cannot reach $ip:$port"
         ui_hint "Check the network connection and that the port is open"
@@ -429,7 +423,6 @@ connect() {
         return 1
     fi
 
-    # Check if sshpass is available
     if ! command -v sshpass >/dev/null 2>&1; then
         _ssh_missing_sshpass "$port" "$username" "$ip"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
@@ -437,7 +430,6 @@ connect() {
         return 1
     fi
 
-    # Attempt SSH connection with stored password
     if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
         ui_ok "Session with '$name' closed"
         STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
@@ -467,7 +459,7 @@ _print_log_line() {
     printf '  %s%s%s\n' "$color" "$line" "${color:+$NC}"
 }
 
-# View connection logs
+# Show the last 20 lines of the vault's connection log, then the statistics
 view_logs() {
     ui_section "Connection log (last 20 entries)"
 
@@ -480,13 +472,12 @@ view_logs() {
         ui_info "No log file yet."
     fi
 
-    # Show current session statistics
     show_statistics
 
     return 0
 }
 
-# View security logs
+# Show the last 20 security events and a summary by severity
 view_security_logs() {
     local security_log="$base_vault_dir/logs/.security.log"
 
@@ -520,18 +511,17 @@ view_security_logs() {
     fi
 }
 
-# Remove server from vault
+# Remove one server, after an encrypted backup of the vault and a confirmation
 remove_server() {
     ui_section "Remove server"
 
-    # ── No-servers guard
     if [[ ! -f "$tmp_servers_file" ]] || [[ ! -s "$tmp_servers_file" ]]; then
         ui_info "No servers in vault '$current_vault_name'."
         ui_hint "Press 2 to add a server"
         return 0
     fi
 
-    # ── Backup current vault
+    # Backup first; nothing is removed if it fails
     local backup_file="$vault/${CONFIG[BACKUP_PREFIX]}_$(date +%Y%m%d_%H%M%S).enc"
     if encrypt_vault "$tmp_servers_file" "$backup_file"; then
         ui_ok "Backup written: $(basename "$backup_file")"
@@ -541,7 +531,7 @@ remove_server() {
         return 1
     fi
 
-    # ── Load & display all servers
+    # Show all servers
     local servers=() line
     while IFS= read -r line; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
@@ -553,7 +543,7 @@ remove_server() {
     print_server_table "${servers[@]}"
     echo
 
-    # ── Prompt for which to remove
+    # Which one?
     ui_ask "Remove (# or name, c to cancel)"; read -r selection
     if [[ "$selection" =~ ^[cC]$ ]]; then
         ui_info "Cancelled."
@@ -568,7 +558,7 @@ remove_server() {
     selection=$((sel_idx + 1))   # line number used below
     IFS='|' read -r selected_name selected_ip selected_user _ selected_port selected_group <<< "${servers[$sel_idx]}"
 
-    # ── Confirm
+    # Confirm
     echo
     ui_warn "This permanently removes:"
     ui_kv "Name" "$selected_name" 8
@@ -581,7 +571,7 @@ remove_server() {
         return 0
     fi
 
-    # ── Perform the removal
+    # Rewrite the list without it
     local new_tmp_file
     new_tmp_file=$(create_svm_temp_file 'remove')
     chmod 600 "$new_tmp_file"
@@ -611,7 +601,8 @@ _show_change() {  # <label> <old> <new>
     return 0
 }
 
-# Modify server in vault
+# Edit one server, after an encrypted backup of the vault. Every prompt
+# shows the current value; Enter keeps it.
 modify_server() {
     ui_section "Modify server"
 
@@ -621,7 +612,7 @@ modify_server() {
         return 0
     fi
 
-    # Create backup before modification
+    # Backup first; nothing is changed if it fails
     local backup_file="$vault/${CONFIG[BACKUP_PREFIX]}_$(date +%Y%m%d_%H%M%S).enc"
     if encrypt_vault "$tmp_servers_file" "$backup_file"; then
         ui_ok "Backup written: $(basename "$backup_file")"
@@ -631,7 +622,6 @@ modify_server() {
         return 1
     fi
 
-    # Load servers
     local servers=() server_names=() server_ips=() server_users=() server_ports=()
     local server_groups=() server_passwords=() server_infos=()
     local line name ip username password port group additional_info
@@ -658,16 +648,14 @@ modify_server() {
     print_server_table "${servers[@]}"
     echo
 
-    # Get user selection
     ui_ask "Modify (# or name, c to cancel)"; read -r selection
 
-    # Handle cancellation
     if [[ "$selection" =~ ^[cC]$ ]]; then
         ui_info "Cancelled."
         return 0
     fi
 
-    # Validate selection (number or name)
+    # The answer may be a number or a name
     local sel_idx rc=0
     sel_idx=$(resolve_server_choice "$selection" "${servers[@]}") || rc=$?
     if (( rc != 0 )); then
@@ -676,7 +664,6 @@ modify_server() {
     fi
     selection=$((sel_idx + 1))   # line number used below
 
-    # Get selected server details
     local selected_index=$((selection - 1))
     local current_name="${server_names[$selected_index]}"
     local current_ip="${server_ips[$selected_index]}"
@@ -690,11 +677,9 @@ modify_server() {
     ui_info "Editing '$current_name'. Press Enter to keep a value."
     echo
 
-    # Get new values with current values as defaults
     ui_label "Name" "$current_name"; read -r new_name
     new_name="${new_name:-$current_name}"
 
-    # IP validation loop
     while true; do
         ui_label "IP address" "$current_ip"; read -r new_ip
         new_ip="${new_ip:-$current_ip}"
@@ -724,7 +709,6 @@ modify_server() {
     ui_label "Username" "$current_user"; read -r new_username
     new_username="${new_username:-$current_user}"
 
-    # Port validation loop
     while true; do
         ui_label "Port" "$current_port"; read -r new_port
         new_port="${new_port:-$current_port}"
@@ -742,12 +726,11 @@ modify_server() {
     ui_label "Info" "$current_info"; read -r new_info
     new_info="${new_info:-$current_info}"
 
-    # Password prompt (separate, masked)
     ui_label "Password" "keep" "(hidden)"; read -rs new_password
     echo
     new_password="${new_password:-$current_password}"
 
-    # Validate remaining input
+    # Same checks as add_server
     if ! validate_server_record "$new_name" "$new_username" "$new_group" "$new_info" "$new_password"; then
         return 1
     fi
@@ -755,14 +738,13 @@ modify_server() {
         return 1
     fi
 
-    # Check if new name conflicts with existing servers (excluding current)
+    # The new name must not belong to another server
     if [[ "$new_name" != "$current_name" ]]; then
         local line_number=0
         while IFS= read -r line; do
             [[ -z "$line" || "$line" =~ ^# ]] && continue
             ((line_number++))
             
-            # Skip the current server being modified
             if [[ $line_number -eq $selection ]]; then
                 continue
             fi
@@ -775,7 +757,7 @@ modify_server() {
         done < "$tmp_servers_file"
     fi
 
-    # Show summary of changes
+    # Summary of what changes
     echo
     local changes=0
     ui_heading "  Changes"
@@ -794,13 +776,13 @@ modify_server() {
     fi
     echo
 
-    # Confirm modification (Enter confirms, as before)
+    # Enter confirms
     if ! ui_confirm "Apply these changes?" y; then
         ui_info "Cancelled."
         return 0
     fi
 
-    # Create new temporary file with the modified server
+    # Write the list again with the edited line
     local new_tmp_file=$(create_svm_temp_file 'modify')
     chmod 600 "$new_tmp_file"
     
@@ -809,22 +791,18 @@ modify_server() {
         [[ -z "$line" || "$line" =~ ^# ]] && continue
         ((line_number++))
         
-        # Replace the line to be modified
         if [[ $line_number -eq $selection ]]; then
             echo "$new_name|$new_ip|$new_username|$(encode_password "$new_password")|$new_port|$new_group|$new_info" >> "$new_tmp_file"
         else
-            # Write all other lines unchanged
             echo "$line" >> "$new_tmp_file"
         fi
     done < "$tmp_servers_file"
 
-    # Replace the original temporary file
     mv "$new_tmp_file" "$tmp_servers_file"
     chmod 600 "$tmp_servers_file"
 
     ui_ok "Server '$new_name' updated"
 
-    # Log the modification
     log_event "SERVER_MODIFIED" "Server modified: $current_name → $new_name ($new_ip)" "$new_name|$new_ip"
     STATS[vault_operations]=$((${STATS[vault_operations]} + 1))
 

@@ -3,33 +3,9 @@
 # ============================================================================
 # SECURITY MODULE
 # ============================================================================
-
+# Login lockout, input checks, environment hardening, security log, file and
+# directory checks, and the per-session temp directory for decrypted data.
 # ============================================================================
-# SECURITY LEVELS AND CONFIGURATION
-# ============================================================================
-
-# Security level definitions
-declare -A SECURITY_LEVELS=(
-    [low]="Basic memory protection"
-    [medium]="Enhanced memory protection"
-    [high]="Maximum security with performance impact"
-)
-
-# Security level configuration
-declare -A SECURITY_CONFIG=(
-    [low_wipe_passes]=1
-    [medium_wipe_passes]=2
-    [high_wipe_passes]=3
-    [low_var_timeout]=60
-    [medium_var_timeout]=300
-    [high_var_timeout]=600
-)
-
-# Variable tracking for sensitive data
-declare -A SENSITIVE_VAR_ACCESS=()
-
-# Default security level (can be overridden in user config)
-: "${MEMORY_SECURITY_LEVEL:=medium}"
 
 # Login attempts are persisted to $login_attempts_file so restarting the
 # program does not reset the counter. (This only slows down casual guessing;
@@ -64,7 +40,9 @@ reset_rate_limit() {
     esac
 }
 
-# Rate limiting functions
+# Return 1 (with a message) while an action is locked out.
+# login: after RATE_LIMITS[max_attempts] failures, counted across runs, wait
+# lockout_duration seconds. search: same idea, counted per session.
 check_rate_limit() {
     local action="$1"
     local current_time=$(date +%s)
@@ -80,7 +58,6 @@ check_rate_limit() {
                     log_security_event "RATE_LIMIT_EXCEEDED" "Login rate limit exceeded - $remaining seconds remaining" "WARNING"
                     return 1
                 else
-                    # Reset rate limit after lockout period
                     reset_rate_limit "login"
                 fi
             fi
@@ -94,7 +71,6 @@ check_rate_limit() {
                     log_security_event "RATE_LIMIT_EXCEEDED" "Search rate limit exceeded - $remaining seconds remaining" "WARNING"
                     return 1
                 else
-                    # Reset rate limit after lockout period
                     RATE_LIMITS[search_attempts]=0
                 fi
             fi
@@ -103,6 +79,7 @@ check_rate_limit() {
     return 0
 }
 
+# Record one failed attempt
 update_rate_limit() {
     local action="$1"
     local current_time=$(date +%s)
@@ -121,52 +98,46 @@ update_rate_limit() {
     esac
 }
 
-# Enhanced input sanitization
+# Strip control characters, cut to max_length and replace shell
+# metacharacters with "_". Usage: sanitize_input <text> [max_length]
 sanitize_input() {
     local input="$1"
     local max_length="${2:-100}"
     
-    # Remove null bytes and control characters
     input=$(echo "$input" | tr -d '\0' | tr -cd '[:print:]\n\t')
     
-    # Limit length
     if [[ ${#input} -gt $max_length ]]; then
         input="${input:0:$max_length}"
     fi
     
-    # Remove potentially dangerous patterns
     input=$(echo "$input" | sed 's/[;&|\\`$(){}[\]<>]/_/g')
     
     echo "$input"
 }
 
-# Validate and sanitize server input
+# Check name, IP, port and username of a server; print the reason on failure
 validate_and_sanitize_server_input() {
     local name="$1"
     local ip="$2"
     local port="$3"
     local username="$4"
     
-    # Sanitize inputs
     name=$(sanitize_input "$name" 50)
     ip=$(sanitize_input "$ip" 15)
     port=$(sanitize_input "$port" 5)
     username=$(sanitize_input "$username" 30)
     
-    # Validate name
     if [[ -z "$name" ]]; then
         ui_err "Server name cannot be empty."
         return 1
     fi
     
-    # Check for dangerous patterns in name
     if [[ "$name" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
         ui_err "Server name contains invalid characters."
         log_security_event "INVALID_INPUT" "Dangerous characters detected in server name: $name" "WARNING"
         return 1
     fi
     
-    # Validate IP address
     if ! [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
         ui_err "Invalid IP address format."
         return 1
@@ -180,19 +151,16 @@ validate_and_sanitize_server_input() {
         fi
     done
     
-    # Validate port
     if ! [[ "$port" =~ ^[0-9]+$ ]] || [[ $port -lt 1 ]] || [[ $port -gt 65535 ]]; then
         ui_err "Invalid port number: must be 1-65535."
         return 1
     fi
     
-    # Validate username
     if [[ -z "$username" ]]; then
         ui_err "Username cannot be empty."
         return 1
     fi
     
-    # Check for dangerous patterns in username
     if [[ "$username" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
         ui_err "Username contains invalid characters."
         log_security_event "INVALID_INPUT" "Dangerous characters detected in username: $username" "WARNING"
@@ -202,39 +170,8 @@ validate_and_sanitize_server_input() {
     return 0
 }
 
-# Enhanced secure memory clearing with random overwrite
-secure_clear() {
-    local var_name="$1"
-    if [[ -n "${!var_name-}" ]]; then
-        local var_content="${!var_name}"
-        local var_length=${#var_content}
-        
-        # Overwrite with random data first
-        local random_data=$(openssl rand -hex $var_length 2>/dev/null || echo "0000000000000000")
-        printf '%s' "$random_data" > /dev/null
-        
-        # Overwrite with zeros
-        printf '\0%.0s' $(seq 1 $var_length) 2>/dev/null
-        
-        # Overwrite with ones
-        printf '\1%.0s' $(seq 1 $var_length) 2>/dev/null
-        
-        # Finally unset the variable
-        unset "$var_name"
-        
-        log_security_event "MEMORY_CLEARED" "Sensitive variable cleared: $var_name" "INFO"
-    fi
-}
-
-# Enhanced secure clearing for multiple variables
-secure_clear_multiple() {
-    local var_names=("$@")
-    for var_name in "${var_names[@]}"; do
-        secure_clear "$var_name"
-    done
-}
-
-# Enhanced error handling with security logging
+# Log an error to the security log and print it.
+# Codes: 1 general, 2 permission, 3 validation, 4 crypto, 5 integrity.
 handle_error() {
     local error_code="$1"
     local error_message="$2"
@@ -268,82 +205,54 @@ handle_error() {
     esac
 }
 
-# Safe execution wrapper
-safe_execute() {
-    local function_name="$1"
-    shift
-    local args=("$@")
-    
-    if ! "$function_name" "${args[@]}"; then
-        local exit_code=$?
-        handle_error $exit_code "Function $function_name failed" "$function_name"
-        return $exit_code
-    fi
-    return 0
-}
-
-# Initialize security directory structure
+# Create the data directory and its logs folder (mode 700)
 init_security_directories() {
-    # Ensure base vault directory exists
     if [ ! -d "$base_vault_dir" ]; then
         mkdir -p "$base_vault_dir"
         chmod 700 "$base_vault_dir"
     fi
     
-    # Ensure security log directory exists
     if [ ! -d "$base_vault_dir/logs" ]; then
         mkdir -p "$base_vault_dir/logs"
         chmod 700 "$base_vault_dir/logs"
     fi
 }
 
-# Secure environment setup
+# Fixed system PATH (no current directory, nothing user-writable first),
+# no variables that change how bash or cd behave, private files, no core dumps.
 setup_secure_environment() {
-    # Initialize security directories
     init_security_directories
 
-    # Set secure PATH - only system directories, no current directory
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     
-    # Clear potentially dangerous environment variables
     unset IFS
     unset CDPATH
     unset ENV
     unset BASH_ENV
     
-    # Set secure umask
     umask 077
-    
-    # Disable core dumps
     ulimit -c 0
     
-    # Set secure file creation mask
-    umask 077
-    
-    # Log environment setup
     log_security_event "ENVIRONMENT_SECURED" "Secure environment initialized" "INFO"
 }
 
-# Process isolation and security
+# Resource limits and a known working directory ($HOME). Relative
+# import/export paths use SVM_LAUNCH_DIR instead (set in svm.sh).
 setup_process_isolation() {
-    # Set process priority to normal (suppress all output)
     renice 0 $$ >/dev/null 2>&1 || true
     
-    # Set secure process limits
-    ulimit -n 1024  # File descriptors
-    ulimit -u 5000  # User processes (increased from 1000)
-    
-    # Disable core dumps for this process
+    ulimit -n 1024  # open files
+    ulimit -u 5000  # processes
     ulimit -c 0
     
-    # Set secure working directory
     cd "$HOME" 2>/dev/null || cd /tmp
     
-    # Log process isolation
     log_security_event "PROCESS_ISOLATED" "Process isolation configured - PID: $$" "INFO"
 }
 
-# Enhanced security logging
+# Append an event to logs/.security.log; CRITICAL events are also printed.
+# Usage: log_security_event <TYPE> <details> [INFO|WARNING|ERROR|CRITICAL]
+# Never pass secrets in <details>.
 log_security_event() {
     local event_type="$1"
     local details="$2"
@@ -353,30 +262,25 @@ log_security_event() {
     local hostname=$(hostname)
     local session_id="$SESSION_START"
     
-    # Determine the appropriate log file location
     local security_log
     if [[ "$SVM_TEST_MODE" == "true" ]]; then
-        # Use test directory for test mode
         security_log="$TEST_LOG_DIR/security.log"
     else
-        # Use the security log in the logs directory for production
         security_log="$base_vault_dir/logs/.security.log"
     fi
     
-    # Create log directory if it doesn't exist
     mkdir -p "$(dirname "$security_log")" 2>/dev/null
     touch "$security_log" 2>/dev/null
     chmod 600 "$security_log" 2>/dev/null
     
     echo "[$timestamp] [$severity] [$user@$hostname] [SID:$session_id] [$event_type] $details" >> "$security_log"
     
-    # Alert on high-severity events
     if [[ "$severity" == "CRITICAL" ]]; then
         ui_err "security alert: $event_type - $details"
     fi
 }
 
-# File ownership verification
+# Return 0 if the file exists and belongs to the current user
 verify_file_ownership() {
     local file="$1"
     local expected_owner=$(whoami)
@@ -392,7 +296,7 @@ verify_file_ownership() {
     return 0
 }
 
-# File permissions verification
+# Return 0 if the file exists and has mode 600
 verify_file_permissions() {
     local file="$1"
     local expected_perms="600"
@@ -408,7 +312,8 @@ verify_file_permissions() {
     return 0
 }
 
-# Directory integrity verification (prevent symlink attacks)
+# Return 0 if the path is a real directory (not a symlink, which could
+# redirect writes elsewhere), owned by the current user, with mode 700
 verify_directory_integrity() {
     local dir="$1"
     
@@ -416,19 +321,16 @@ verify_directory_integrity() {
         return 1
     fi
     
-    # Check if it's a real directory, not a symlink
     if [[ -L "$dir" ]]; then
         log_security_event "SYMLINK_ATTACK" "Directory $dir is a symlink" "CRITICAL"
         return 1
     fi
     
-    # Verify it's owned by the current user
     if [[ "$(stat -c %u "$dir")" != "$(id -u)" ]]; then
         log_security_event "DIRECTORY_OWNERSHIP_VIOLATION" "Directory $dir has wrong owner" "WARNING"
         return 1
     fi
     
-    # Verify directory permissions
     if [[ "$(stat -c %a "$dir")" != "700" ]]; then
         log_security_event "DIRECTORY_PERMISSION_VIOLATION" "Directory $dir has wrong permissions" "WARNING"
         return 1
@@ -437,7 +339,7 @@ verify_directory_integrity() {
     return 0
 }
 
-# Enhanced temp directory management
+# Create (and check) this session's temp directory, SVM_TEMP_DIR
 setup_temp_directory() {
     if [[ -d "$SVM_TEMP_DIR" ]] && verify_directory_integrity "$SVM_TEMP_DIR"; then
         return 0
@@ -460,7 +362,6 @@ setup_temp_directory() {
         log_security_event "TEMP_DIR_CREATED" "SVM temp directory created: $SVM_TEMP_DIR" "INFO"
     fi
 
-    # Verify directory integrity
     if ! verify_directory_integrity "$SVM_TEMP_DIR"; then
         log_security_event "TEMP_DIR_INTEGRITY_FAILED" "Temp directory integrity check failed: $SVM_TEMP_DIR" "CRITICAL"
         return 1
@@ -469,17 +370,16 @@ setup_temp_directory() {
     return 0
 }
 
-# Create secure temp file in SVM temp directory
+# Create a private temp file in the session directory and print its path.
+# The purpose only goes into the file name. Usage: f=$(create_svm_temp_file export)
 create_svm_temp_file() {
     local purpose="${1:-general}"
     local temp_file
     
-    # Ensure temp directory exists
     if ! setup_temp_directory; then
         return 1
     fi
     
-    # Create temp file with purpose-specific naming
     temp_file=$(mktemp -p "$SVM_TEMP_DIR" -t "${SVM_TEMP_PREFIX}${purpose}-XXXXXXXXXX")
     
     if [[ $? -ne 0 ]]; then
@@ -487,31 +387,27 @@ create_svm_temp_file() {
         return 1
     fi
     
-    # Set secure permissions
     chmod 600 "$temp_file"
     
-    # Verify ownership
     if [[ "$(stat -c %u "$temp_file")" != "$(id -u)" ]]; then
         rm -f "$temp_file"
         log_security_event "SVM_TEMP_FILE_OWNERSHIP_VIOLATION" "SVM temp file $temp_file has wrong owner" "CRITICAL"
         return 1
     fi
     
-    # Register temp file for cleanup
     register_temp_file "$temp_file"
     
     echo "$temp_file"
 }
 
-# Register temp file for cleanup
+# Note the file in the session's .cleanup_list. Cleanup wipes the whole
+# session directory anyway; the list is only a record.
 register_temp_file() {
     local temp_file="$1"
     local cleanup_file="$SVM_TEMP_DIR/.cleanup_list"
     
-    # Add to cleanup list
     echo "$temp_file|$(date +%s)" >> "$cleanup_file" 2>/dev/null
     
-    # Set secure permissions on cleanup list
     chmod 600 "$cleanup_file" 2>/dev/null
 }
 
@@ -544,22 +440,23 @@ wipe_session_files() {
     return 0
 }
 
-# Clean up all SVM temp files
+# Shred this session's files and remove its temp directory (used on exit)
 cleanup_all_svm_temp_files() {
     if [[ ! -d "$SVM_TEMP_DIR" ]]; then
         return 0
     fi
     
-    # Securely delete all files in temp directory
     find "$SVM_TEMP_DIR" -type f -exec shred -zfu -n "${CONFIG[SHRED_PASSES]}" {} \; 2>/dev/null
     
-    # Remove temp directory
     rm -rf "$SVM_TEMP_DIR" 2>/dev/null
     
     log_security_event "ALL_SVM_TEMP_FILES_CLEANED" "All SVM temp files cleaned and directory removed" "INFO"
 }
 
-# Secure directory operations
+# secure_directory_operation create|verify|cleanup <dir>
+#   create   make the directory with mode 700 and check it
+#   verify   check owner, mode and that it is not a symlink
+#   cleanup  shred its files and remove it
 secure_directory_operation() {
     local operation="$1"
     local path="$2"
@@ -571,12 +468,10 @@ secure_directory_operation() {
                 return 0
             fi
             
-            # Create directory with secure permissions
             mkdir -p "$path" 2>/dev/null
             if [[ $? -eq 0 ]]; then
                 chmod 700 "$path"
                 
-                # Verify directory integrity
                 if ! verify_directory_integrity "$path"; then
                     rmdir "$path" 2>/dev/null
                     handle_error 5 "Directory integrity check failed: $path" "secure_directory_operation"
@@ -607,7 +502,6 @@ secure_directory_operation() {
             
         "cleanup")
             if [[ -d "$path" ]]; then
-                # Remove directory contents securely
                 find "$path" -type f -exec shred -zfu -n "${CONFIG[SHRED_PASSES]}" {} \; 2>/dev/null
                 rm -rf "$path" 2>/dev/null
                 log_security_event "DIRECTORY_CLEANED" "Directory cleaned and removed: $path" "INFO"
@@ -622,64 +516,61 @@ secure_directory_operation() {
 }
 
 # ============================================================================
-# MEMORY SECURITY SECTION
-# Provides POSIX-compliant functions for secure memory handling to prevent
-# sensitive data exposure through memory dumps or unauthorized access.
+# CLEARING SECRETS FROM VARIABLES
 # ============================================================================
+# Bash has no way to overwrite the memory a value occupied. What these
+# functions really do is unset the variable, so the secret is no longer
+# reachable from the script. Core dumps are disabled separately (svm.sh).
 
-# Overwrite a variable with a pattern to sanitize memory securely
-# Uses a DOD-style multiple pass memory overwriting pattern
+# Unset a variable and log it. The printf/dd "passes" only write to
+# /dev/null; they are harmless but do not touch the variable's memory.
 safe_memory_wipe() {
     var_name="$1"
     var_value="${!var_name}"
 
-    # First pass: overwrite with 0xFF
     printf '\377%.0s' $(seq 1 ${#var_value}) > /dev/null 2>&1
-    # Second pass: overwrite with 0x00
     printf '\0%.0s' $(seq 1 ${#var_value}) > /dev/null 2>&1
-    # Third pass: overwrite with random data
     dd if=/dev/urandom bs=1 count=${#var_value} >/dev/null 2>&1
 
-    # Unset variable
     unset $var_name
     log_security_event "VARIABLE_WIPED" "Sensitive variable $var_name wiped securely" "INFO"
 }
 
-# Setup trap to sanitize memory on exit
+# Unset every variable named in an array (or a single variable).
+# Usage: sanitize_memory_on_exit <array_or_variable_name>
 sanitize_memory_on_exit() {
     local array_name="$1"
     local array_ref="$array_name[@]"
     
-    # If input is an array, process each element
     if declare -p "$array_name" 2>/dev/null | grep -q '^declare \-a'; then
         for var in "${!array_ref}"; do
             safe_memory_wipe "$var"
         done
     else
-        # Handle single variable
         safe_memory_wipe "$array_name"
     fi
 }
 
+# Replaced by svm.sh's own trap once main() starts; covers exits before that.
 trap 'sanitize_memory_on_exit sensitive_vars' EXIT
+
+# Run a simple command (no shell metacharacters) with a timeout.
+# Usage: secure_exec <command> [timeout_seconds]
 secure_exec() {
     local command="$1"
     local timeout="${2:-30}"
     
-    # Validate command
     if [[ -z "$command" ]]; then
         handle_error 3 "Empty command provided" "secure_exec"
         return 1
     fi
     
-    # Check for dangerous patterns
     if [[ "$command" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
         log_security_event "DANGEROUS_COMMAND" "Dangerous command pattern detected: $command" "CRITICAL"
         handle_error 3 "Dangerous command pattern detected" "secure_exec"
         return 1
     fi
     
-    # Execute with timeout
     timeout "$timeout" bash -c "$command" 2>/dev/null
     local exit_code=$?
     
@@ -692,7 +583,11 @@ secure_exec() {
     return $exit_code
 }
 
-# Secure network operations
+# secure_network_operation test_connectivity <host> [port] [timeout]
+#   0 if the port answers (nc or telnet; falls back to ping, which only
+#   shows the host is up)
+# secure_network_operation validate_host <host>
+#   0 for a valid IPv4 address or domain name
 secure_network_operation() {
     local operation="$1"
     local host="$2"
@@ -701,7 +596,6 @@ secure_network_operation() {
     
     case "$operation" in
         "test_connectivity")
-            # Test basic connectivity with timeout
             if command -v nc >/dev/null 2>&1; then
                 timeout "$timeout" nc -z "$host" "$port" 2>/dev/null
                 return $?
@@ -709,16 +603,13 @@ secure_network_operation() {
                 timeout "$timeout" bash -c "echo quit | telnet $host $port" 2>/dev/null | grep -q "Connected"
                 return $?
             else
-                # Fallback to ping
                 timeout "$timeout" ping -c 1 "$host" >/dev/null 2>&1
                 return $?
             fi
             ;;
             
         "validate_host")
-            # Validate host format
             if [[ "$host" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-                # IP address format
                 IFS='.' read -r -a ip_parts <<< "$host"
                 for part in "${ip_parts[@]}"; do
                     if [[ $part -gt 255 ]]; then
@@ -727,7 +618,6 @@ secure_network_operation() {
                 done
                 return 0
             elif [[ "$host" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-                # Domain name format
                 return 0
             else
                 return 1
@@ -740,46 +630,3 @@ secure_network_operation() {
             ;;
     esac
 }
-
-# Secure configuration validation
-validate_secure_config() {
-    local config_key="$1"
-    local config_value="$2"
-    
-    case "$config_key" in
-        "PBKDF2_ITERATIONS")
-            if ! [[ "$config_value" =~ ^[0-9]+$ ]] || [[ $config_value -lt 100000 ]]; then
-                log_security_event "CONFIG_VALIDATION_FAILED" "Invalid PBKDF2 iterations: $config_value" "WARNING"
-                return 1
-            fi
-            ;;
-            
-        "PASSPHRASE_TIMEOUT")
-            if ! [[ "$config_value" =~ ^[0-9]+$ ]] || [[ $config_value -lt 60 ]] || [[ $config_value -gt 3600 ]]; then
-                log_security_event "CONFIG_VALIDATION_FAILED" "Invalid passphrase timeout: $config_value" "WARNING"
-                return 1
-            fi
-            ;;
-            
-        "MAX_LOGIN_ATTEMPTS")
-            if ! [[ "$config_value" =~ ^[0-9]+$ ]] || [[ $config_value -lt 1 ]] || [[ $config_value -gt 10 ]]; then
-                log_security_event "CONFIG_VALIDATION_FAILED" "Invalid max login attempts: $config_value" "WARNING"
-                return 1
-            fi
-            ;;
-            
-        "CONNECTION_TIMEOUT")
-            if ! [[ "$config_value" =~ ^[0-9]+$ ]] || [[ $config_value -lt 5 ]] || [[ $config_value -gt 120 ]]; then
-                log_security_event "CONFIG_VALIDATION_FAILED" "Invalid connection timeout: $config_value" "WARNING"
-                return 1
-            fi
-            ;;
-            
-        *)
-            # Unknown config key - log but don't fail
-            log_security_event "CONFIG_UNKNOWN_KEY" "Unknown configuration key: $config_key" "INFO"
-            ;;
-    esac
-    
-    return 0
-} 

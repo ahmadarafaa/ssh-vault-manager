@@ -271,20 +271,19 @@ decrypt_vault() {
     return 1
 }
 
-# Prompt for vault passphrase (now uses master passphrase)
+# Select the passphrase for the current vault. Every vault uses the master
+# passphrase; this checks that one is selected and available.
 prompt_passphrase() {
     if [[ -z "$current_vault_name" ]]; then
         ui_err "No vault selected. Please select a vault first."
         return 1
     fi
 
-    # Use master passphrase for all vault operations
     if [[ -z "$master_passphrase" ]]; then
         ui_err "Master passphrase not available. Please restart the application."
         return 1
     fi
 
-    # Set passphrase to master passphrase
     passphrase="$master_passphrase"
     PASSPHRASE_TIMESTAMP=$(date +%s)
 
@@ -292,12 +291,12 @@ prompt_passphrase() {
     return 0
 }
 
-# Check if vault file exists and is accessible
+# Open the current vault: decrypt it into $tmp_servers_file, or create an
+# empty encrypted vault if it has no file yet. Then check its owner and mode.
 check_file() {
     if [[ ! -f "$servers_file" ]]; then
         ui_info "No vault file found. Creating new vault..."
 
-        # Use master passphrase for new vault
         if [[ -z "$master_passphrase" ]]; then
             ui_err "Master passphrase not available. Cannot create vault."
             return 1
@@ -306,11 +305,9 @@ check_file() {
         passphrase="$master_passphrase"
         PASSPHRASE_TIMESTAMP=$(date +%s)
 
-        # Create empty temporary file
         touch "$tmp_servers_file"
         chmod 600 "$tmp_servers_file"
 
-        # Encrypt and save the empty vault
         if encrypt_vault "$tmp_servers_file" "$servers_file"; then
             log_event "VAULT_CREATED" "New vault file created: $servers_file"
         else
@@ -318,7 +315,6 @@ check_file() {
             return 1
         fi
     else
-        # Vault file exists, decrypt it to populate tmp_servers_file
         if [[ -z "$master_passphrase" ]]; then
             ui_err "Master passphrase not available. Cannot decrypt vault."
             return 1
@@ -327,18 +323,15 @@ check_file() {
         passphrase="$master_passphrase"
         PASSPHRASE_TIMESTAMP=$(date +%s)
 
-        # Decrypt the existing vault
         if ! decrypt_vault "$servers_file" "$tmp_servers_file"; then
             ui_err "Failed to decrypt vault. Check your master passphrase."
             return 1
         fi
 
-        # Set secure permissions on decrypted file
         chmod 600 "$tmp_servers_file"
         log_event "VAULT_LOADED" "Existing vault decrypted and loaded: $servers_file"
     fi
 
-    # Verify file integrity
     if ! verify_file_ownership "$servers_file" || ! verify_file_permissions "$servers_file"; then
         ui_err "Vault file integrity check failed."
         log_security_event "VAULT_INTEGRITY_FAILED" "Vault file integrity check failed: $servers_file" "CRITICAL"
@@ -348,7 +341,7 @@ check_file() {
     return 0
 }
 
-# Save vault with encryption
+# Encrypt $tmp_servers_file back into the vault file
 save_vault() {
     if [[ -f "$tmp_servers_file" ]]; then
         if encrypt_vault "$tmp_servers_file" "$servers_file"; then
