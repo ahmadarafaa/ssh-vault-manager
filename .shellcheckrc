@@ -1,0 +1,5 @@
+# ShellCheck settings for this project (used by the editor and the CLI).
+# svm.sh loads its modules with source "$LIB_DIR/<name>.sh"; look for them in lib/.
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/lib
+external-sources=true
