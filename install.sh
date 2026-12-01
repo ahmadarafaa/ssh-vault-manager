@@ -1,565 +1,324 @@
-#!/usr/bin/env sh
-# Get script directory and read version
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SVM_VERSION=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null) || SVM_VERSION=""
-SVM_VERSION="${SVM_VERSION#v}"
-SVM_VERSION="${SVM_VERSION:-unknown}"
-
+#!/bin/sh
 # ============================================================================
-# SSH Vault Manager Installer ${SVM_VERSION}
+# SSH Vault Manager - installer
 # ============================================================================
+# Installs SVM for the current user. No root access is needed.
 #
-# DESCRIPTION:
-#   POSIX-compliant installer script for SSH Vault Manager that follows XDG
-#   Base Directory Specification. Installs the application files to a user's
-#   local directory and creates a convenient wrapper script.
+# Usage: sh install.sh [options]
 #
-# DEPENDENCIES:
-#   - sh:     POSIX-compliant shell
-#   - mkdir:  Create directories
-#   - rm:     Remove files and directories
-#   - cp:     Copy files and directories
-#   - chmod:  Change file permissions
-#   - cat:    Concatenate and print files
+#   --install-dir DIR   where the program files go
+#                       (default: ~/.local/share/opt/ssh-vault-manager)
+#   --wrapper PATH      full path of the 'svm' command (default: ~/.local/bin/svm);
+#                       svm-update and svm-uninstall are placed next to it
+#   --data-dir DIR      where vaults and logs are kept (default: $SVM_HOME or ~/.svm)
+#   --restore DIR       restore vaults from a backup made by svm-uninstall
+#   -h, --help          show this help
 #
-# USAGE:
-#   ./install.sh                        # Default installation
-#   ./install.sh --help                 # Show help
-#   ./install.sh --install-dir /path    # Custom installation directory
-#   ./install.sh --wrapper /path/cmd    # Custom wrapper location
+# Running it again upgrades the program in place; existing vaults are kept.
 #
-# EXAMPLES:
-#   ./install.sh
-#   ./install.sh --install-dir ~/.apps/svm --wrapper ~/bin/sshvault
-#
-# ENVIRONMENT VARIABLES:
-#   INSTALL_DIR:    Override installation directory
-#   WRAPPER_LINK:   Override wrapper script location
-#   XDG_DATA_HOME:  User data directory (default: ~/.local/share)
-#   XDG_BIN_HOME:   User binary directory (default: ~/.local/bin)
-#   HOME:           User home directory
-#
-# SECURITY CONSIDERATIONS:
-#   - Files are installed with current user permissions
-#   - Wrapper executable has its execute bit set (chmod +x)
-#   - No system-wide changes are made; all changes are user-local
-#
-# AUTHOR:
-#   SSH Vault Manager Team
-#   License: MIT (see LICENSE file for details)
-#
+# What it does:
+#   1. Checks the requirements (bash 4+, openssl with PBKDF2; sshpass and git
+#      are optional)
+#   2. Copies the program to the install directory
+#   3. Prepares the data directory: keeps existing data, restores a backup,
+#      or creates an empty "default" vault
+#   4. Creates the svm, svm-update and svm-uninstall commands, which remember
+#      the chosen directories
 # ============================================================================
-
-# Exit on error or undefined var
 set -eu
 
-# Default XDG locations
-: "${XDG_DATA_HOME:=${HOME}/.local/share}"
-: "${XDG_BIN_HOME:=${HOME}/.local/bin}"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
+: "${XDG_DATA_HOME:=$HOME/.local/share}"
+: "${XDG_BIN_HOME:=$HOME/.local/bin}"
 INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
 WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
-# Data directory (vaults, logs). Same rules as lib/config.sh: SVM_HOME, then
-# the older SVM_CONFIG_DIR, then ~/.svm. Can also be set with --data-dir.
-BASE_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-${HOME}/.svm}}"
-RESTORE_FROM_BACKUP=false
-CUSTOM_BACKUP_PATH=""
+DATA_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-$HOME/.svm}}"
+RESTORE_DIR=""
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m' # No Color
-
-# Function to detect backup directories
-find_backups() {
-    # Find all svm-backup-* directories in the home directory
-    local backup_dirs
-    backup_dirs=$(find "$HOME" -maxdepth 1 -type d -name "svm-backup-*" 2>/dev/null | sort -r)
-    
-    # Debug: show what backups were found
-    if [ -n "$backup_dirs" ]; then
-        echo "${BLUE}Debug: Found backup directories:${NC}" >&2
-        echo "$backup_dirs" | while read -r dir; do
-            if [ -n "$dir" ]; then
-                echo "  - $dir" >&2
-            fi
-        done
-    else
-        echo "${YELLOW}Debug: No backup directories found in $HOME${NC}" >&2
-    fi
-    
-    echo "$backup_dirs"
-}
-
-# Function to validate a backup directory
-validate_backup() {
-    local backup_dir="$1"
-    # Check if this is a valid SVM backup
-    if [ -d "$backup_dir/vaults" ] || [ -f "$backup_dir/.vault_registry" ]; then
-        # Additional validation: check if vaults directory contains actual vaults
-        if [ -d "$backup_dir/vaults" ]; then
-            local vault_count=0
-            for vault_dir in "$backup_dir/vaults"/*; do
-                if [ -d "$vault_dir" ]; then
-                    vault_count=$((vault_count + 1))
-                fi
-            done
-            # Even if no vaults exist, it's still a valid backup structure
-        fi
-        return 0  # Valid backup
-    else
-        return 1  # Invalid backup
-    fi
-}
-
-# Function to restore from backup
-restore_from_backup() {
-    local backup_dir="$1"
-    local target_dir="$BASE_DIR"
-    
-    echo "${BLUE}Restoring from backup: $backup_dir${NC}"
-    
-    # Check if the backup is valid
-    if ! validate_backup "$backup_dir"; then
-        echo "${RED}❌ Invalid backup directory: $backup_dir${NC}"
-        echo "   The directory does not contain valid SVM data."
-        return 1
-    fi
-    
-    # Create target directory if it doesn't exist
-    mkdir -p "$target_dir"
-    
-    # Check if the target directory already has data
-    if [ -d "$target_dir/vaults" ] || [ -f "$target_dir/.vault_registry" ]; then
-        echo "${YELLOW}⚠️ Existing data found in $target_dir${NC}"
-        printf "${BOLD}Overwrite existing data? [y/N]: ${NC}"
-        read -r overwrite
-        
-        # Convert to lowercase for case-insensitive comparison
-        overwrite_lower=$(echo "$overwrite" | tr '[:upper:]' '[:lower:]')
-        
-        if [ "$overwrite_lower" != "y" ] && [ "$overwrite_lower" != "yes" ]; then
-            echo "${YELLOW}Restoration cancelled.${NC}"
-            return 1
-        fi
-        
-        echo "Removing existing data..."
-    fi
-    
-    # Clear target directory but keep the directory itself
-    rm -rf "${target_dir:?}"/*
-    rm -rf "${target_dir:?}"/.[!.]* 2>/dev/null || true
-    rm -rf "${target_dir:?}"/..?* 2>/dev/null || true
-    
-    # Copy backup data
-    echo "Copying data from backup..."
-    if cp -a "$backup_dir/." "$target_dir" 2>/dev/null; then
-        # Set secure permissions
-        chmod 700 "$target_dir"
-        chmod 700 "$target_dir/logs" 2>/dev/null || true
-        chmod 700 "$target_dir/vaults" 2>/dev/null || true
-        chmod 600 "$target_dir/logs/.security.log" 2>/dev/null || true
-        chmod 600 "$target_dir/.vault_registry" 2>/dev/null || true
-        
-        # Set secure permissions for all individual vault directories
-        if [ -d "$target_dir/vaults" ]; then
-            echo "${BLUE}Restoring vault permissions...${NC}"
-            local vault_count=0
-            for vault_dir in "$target_dir/vaults"/*; do
-                if [ -d "$vault_dir" ]; then
-                    local vault_name=$(basename "$vault_dir")
-                    echo "  • Restoring vault: $vault_name"
-                    chmod 700 "$vault_dir"
-                    # Set permissions for vault configuration files
-                    chmod 600 "$vault_dir/.svm.conf" 2>/dev/null || true
-                    chmod 600 "$vault_dir/.vault.enc" 2>/dev/null || true
-                    chmod 600 "$vault_dir/.connection.log" 2>/dev/null || true
-                    vault_count=$((vault_count + 1))
-                fi
-            done
-            echo "${GREEN}✓ Restored $vault_count vault(s) with secure permissions${NC}"
-        fi
-        
-        # Verify restoration by checking vault registry and directories
-        echo "${BLUE}Verifying restoration...${NC}"
-        local restored_vaults=0
-        local registry_vaults=0
-        
-        # Count restored vault directories
-        if [ -d "$target_dir/vaults" ]; then
-            for vault_dir in "$target_dir/vaults"/*; do
-                if [ -d "$vault_dir" ]; then
-                    restored_vaults=$((restored_vaults + 1))
-                fi
-            done
-        fi
-        
-        # Count vaults in registry
-        if [ -f "$target_dir/.vault_registry" ]; then
-            registry_vaults=$(wc -l < "$target_dir/.vault_registry" 2>/dev/null || echo 0)
-        fi
-        
-        echo "${GREEN}✓ Vault directories restored: $restored_vaults${NC}"
-        echo "${GREEN}✓ Vault registry entries: $registry_vaults${NC}"
-        
-        if [ $restored_vaults -gt 0 ]; then
-            echo "${GREEN}✅ Backup restored successfully!${NC}"
-        else
-            echo "${YELLOW}⚠️ Backup restored but no vaults found. This might be expected for empty installations.${NC}"
-        fi
-        
-        return 0
-    else
-        echo "${RED}❌ Failed to restore from backup.${NC}"
-        return 1
-    fi
-}
-
-# Function to create a default vault after fresh installation
-create_default_vault() {
-    local default_vault_name="default"
-    local default_vault_path="$BASE_DIR/vaults/$default_vault_name"
-    
-    echo "${BLUE}Creating default vault...${NC}"
-    
-    # Create the default vault directory
-    mkdir -p "$default_vault_path"
-    chmod 700 "$default_vault_path"
-    
-    # Add to vault registry
-    echo "$default_vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$BASE_DIR/.vault_registry"
-    
-    # Set as current vault
-    echo "$default_vault_name" > "$BASE_DIR/.current_vault"
-    chmod 600 "$BASE_DIR/.current_vault"
-    
-    # Create default configuration file for the vault
-    cat > "$default_vault_path/.svm.conf" << 'EOF'
-# SVM Configuration File
-PBKDF2_ITERATIONS=600000
-CIPHER=aes-256-cbc
-DIGEST=sha512
-VAULT_VERSION=2.0
-PASSPHRASE_TIMEOUT=300
-MAX_LOGIN_ATTEMPTS=3
-CONNECTION_TIMEOUT=30
-CACHE_ENABLED=true
-LOG_MAX_LINES=1000
-VERIFY_INTEGRITY=true
-AUTO_BACKUP=true
-BACKUP_RETENTION=5
-EOF
-    chmod 600 "$default_vault_path/.svm.conf"
-    
-    echo "${GREEN}✅ Default vault '$default_vault_name' created successfully.${NC}"
-    echo "${CYAN}You can start adding servers to your vault using the 'svm' command.${NC}"
-}
+# ---------------------------------------------------------------- output ---
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${SVM_NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    C_RED=$(printf '\033[31m'); C_GREEN=$(printf '\033[32m'); C_YELLOW=$(printf '\033[33m')
+    C_BLUE=$(printf '\033[34m'); C_BOLD=$(printf '\033[1m'); C_DIM=$(printf '\033[2m'); C_OFF=$(printf '\033[0m')
+else
+    C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_BOLD=""; C_DIM=""; C_OFF=""
+fi
+section() { printf '\n%s%s==>%s %s%s%s\n' "$C_BOLD" "$C_BLUE" "$C_OFF" "$C_BOLD" "$*" "$C_OFF"; }
+ok()      { printf '  %sok%s   %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+warn()    { printf '  %swarn%s %s\n' "$C_YELLOW" "$C_OFF" "$*"; }
+err()     { printf '  %serr%s  %s\n' "$C_RED" "$C_OFF" "$*" >&2; }
+hint()    { printf '  %s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
+kv()      { printf '  %-10s %s\n' "$1" "$2"; }
+die()     { err "$*"; exit 1; }
 
 usage() {
-  echo "Usage: $0 [--install-dir DIR] [--wrapper PATH] [--data-dir DIR]"
-  echo
-  echo "  --install-dir DIR  where to copy code (default: $INSTALL_DIR)"
-  echo "  --wrapper PATH     where to place 'svm' wrapper (default: $WRAPPER_LINK)"
-  echo "  --data-dir DIR     where vaults and logs live (default: $BASE_DIR)"
-  echo "                     same as setting SVM_HOME"
-  echo "  -h, --help         show this help and exit"
-  exit 1
+    sed -n '7,17p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
 }
 
-# Parse args
+# "~/x" for paths under $HOME, for display only
+short() {
+    case "$1" in
+        "$HOME") printf '~' ;;
+        "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Expand ~, make absolute, drop trailing slashes
+abs_path() {
+    p=$1
+    case "$p" in
+        "~") p=$HOME ;;
+        "~/"*) p="$HOME/${p#"~/"}" ;;
+    esac
+    case "$p" in
+        /*) ;;
+        *) p="$(pwd)/$p" ;;
+    esac
+    while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done
+    printf '%s\n' "$p"
+}
+
+# The paths end up inside the generated commands, so keep them plain
+check_path() {  # <description> <path>
+    case "$2" in
+        *'"'*|*'$'*|*'`'*|*'\'*) die "The $1 path cannot contain \", \$, \` or \\: $2" ;;
+    esac
+}
+
+# --------------------------------------------------------------- options ---
+need_value() { [ "$2" -ge 2 ] || die "$1 needs a value (see --help)"; }
 while [ $# -gt 0 ]; do
-  case "$1" in
-    --install-dir)
-      INSTALL_DIR="$2"; shift 2 ;;
-    --wrapper)
-      WRAPPER_LINK="$2"; shift 2 ;;
-    --data-dir)
-      BASE_DIR="$2"; shift 2 ;;
-    -h|--help)
-      usage ;;
-    *)
-      echo "Unknown option: $1"; usage ;;
-  esac
+    case "$1" in
+        --install-dir) need_value "$1" $#; INSTALL_DIR=$2; shift 2 ;;
+        --wrapper)     need_value "$1" $#; WRAPPER_LINK=$2; shift 2 ;;
+        --data-dir)    need_value "$1" $#; DATA_DIR=$2; shift 2 ;;
+        --restore)     need_value "$1" $#; RESTORE_DIR=$2; shift 2 ;;
+        -h|--help)     usage 0 ;;
+        *)             err "Unknown option: $1"; usage 1 >&2 ;;
+    esac
 done
 
-# Normalise and validate the data directory
-case "$BASE_DIR" in
-  "~"|"~/"*) BASE_DIR="$HOME${BASE_DIR#\~}" ;;
-esac
-case "$BASE_DIR" in
-  /*) ;;
-  *) BASE_DIR="$(pwd)/$BASE_DIR" ;;
-esac
-while [ "$BASE_DIR" != "/" ] && [ "${BASE_DIR%/}" != "$BASE_DIR" ]; do BASE_DIR="${BASE_DIR%/}"; done
-case "$BASE_DIR" in
-  /|"$HOME")
-    echo "${RED}Refusing to use '$BASE_DIR' as the data directory.${NC}"; exit 1 ;;
-  *'"'*|*'$'*|*'`'*|*'\'*)
-    echo "${RED}The data directory path cannot contain \", \$, \` or \\.${NC}"; exit 1 ;;
+INSTALL_DIR=$(abs_path "$INSTALL_DIR")
+WRAPPER_LINK=$(abs_path "$WRAPPER_LINK")
+DATA_DIR=$(abs_path "$DATA_DIR")
+BIN_DIR=$(dirname "$WRAPPER_LINK")
+[ -z "$RESTORE_DIR" ] || RESTORE_DIR=$(abs_path "$RESTORE_DIR")
+
+check_path "install" "$INSTALL_DIR"
+check_path "command" "$WRAPPER_LINK"
+check_path "data" "$DATA_DIR"
+case "$DATA_DIR" in /|"$HOME") die "Refusing to use $DATA_DIR as the data directory." ;; esac
+case "$INSTALL_DIR" in /|"$HOME") die "Refusing to install into $INSTALL_DIR." ;; esac
+[ "$INSTALL_DIR" != "$SCRIPT_DIR" ] || die "The install directory is the source directory itself; choose another --install-dir."
+case "$DATA_DIR/" in
+    "$INSTALL_DIR/"*) die "The data directory cannot be inside the install directory (updates replace it)." ;;
 esac
 
-# Check for existing backups
-BACKUPS=$(find_backups)
-BACKUP_COUNT=$(echo "$BACKUPS" | grep -v "^$" | wc -l)
+VERSION=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)
+VERSION=${VERSION#v}
+VERSION=${VERSION:-unknown}
 
-# Handle backup restoration if backups are found
-if [ "$BACKUP_COUNT" -gt 0 ]; then
-    echo "${BLUE}${BOLD}=== SSH Vault Manager Installation ===${NC}"
-    echo
-    echo "${GREEN}Found $BACKUP_COUNT previous backup(s):${NC}"
-    
-    # List the first 5 backups with their timestamps
-    echo "$BACKUPS" | head -5 | while read -r backup_dir; do
-        # Extract timestamp from directory name
-        timestamp=$(echo "$backup_dir" | grep -o '[0-9]\{8\}-[0-9]\{6\}')
-        # Convert timestamp to readable format
-        if [ -n "$timestamp" ]; then
-            year=$(echo "$timestamp" | cut -c1-4)
-            month=$(echo "$timestamp" | cut -c5-6)
-            day=$(echo "$timestamp" | cut -c7-8)
-            hour=$(echo "$timestamp" | cut -c10-11)
-            minute=$(echo "$timestamp" | cut -c12-13)
-            second=$(echo "$timestamp" | cut -c14-15)
-            readable_date="$year-$month-$day $hour:$minute:$second"
-            
-            # Check if the backup is valid
-            if validate_backup "$backup_dir"; then
-                status="${GREEN}(valid)${NC}"
-            else
-                status="${RED}(invalid)${NC}"
-            fi
-            
-            echo "  • ${CYAN}$backup_dir${NC} [$readable_date] $status"
-        else
-            echo "  • ${CYAN}$backup_dir${NC} ${YELLOW}(unknown date)${NC}"
-        fi
-    done
-    
-    # Show ellipsis if there are more than 5 backups
-    if [ "$BACKUP_COUNT" -gt 5 ]; then
-        remaining=$((BACKUP_COUNT - 5))
-        echo "  ... and $remaining more backup(s)"
+section "Installing SSH Vault Manager $VERSION"
+kv "program" "$(short "$INSTALL_DIR")"
+kv "commands" "$(short "$WRAPPER_LINK"), svm-update, svm-uninstall"
+kv "data" "$(short "$DATA_DIR")"
+
+# ---------------------------------------------------------- requirements ---
+section "Checking requirements"
+missing=0
+
+if command -v bash >/dev/null 2>&1; then
+    bash_version=$(bash -c 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"')
+    if [ "${bash_version%%.*}" -ge 4 ]; then
+        ok "bash $bash_version"
+    else
+        err "bash $bash_version is too old; 4.0 or newer is required"
+        missing=1
     fi
-    
-    echo
-    echo "${BOLD}What would you like to do?${NC}"
-    echo "${CYAN}  1. ${NC}Continue with fresh installation (ignore backups)"
-    echo "${CYAN}  2. ${NC}Restore from most recent backup"
-    echo "${CYAN}  3. ${NC}List all backups and choose one"
-    echo "${CYAN}  4. ${NC}Specify a custom backup location"
-    printf "${BOLD}Enter option [1-4] (default: 1): ${NC}"
-    read -r option_number
-    
-    case "$option_number" in
-        2)
-            MOST_RECENT_BACKUP=$(echo "$BACKUPS" | head -1 | tr -d '\n\r')
-            echo "${BLUE}Selected most recent backup: '$MOST_RECENT_BACKUP'${NC}"
-            echo "${CYAN}Debug: Backup path length: ${#MOST_RECENT_BACKUP}${NC}"
-            
-            if [ -n "$MOST_RECENT_BACKUP" ]; then
-                # Check if the directory actually exists
-                if [ ! -d "$MOST_RECENT_BACKUP" ]; then
-                    echo "${RED}❌ Error: Backup directory does not exist: $MOST_RECENT_BACKUP${NC}"
-                    echo "${YELLOW}This might be a path resolution issue.${NC}"
-                elif ! validate_backup "$MOST_RECENT_BACKUP"; then
-                    echo "${RED}❌ Backup validation failed for: $MOST_RECENT_BACKUP${NC}"
-                    echo "${YELLOW}This backup may be corrupted or incomplete.${NC}"
-                    echo "${CYAN}Try using option 3 to manually select a different backup.${NC}"
-                else
-                    echo "${GREEN}✓ Backup validation passed${NC}"
-                    if restore_from_backup "$MOST_RECENT_BACKUP"; then
-                        RESTORE_FROM_BACKUP=true
-                    else
-                        echo "${RED}❌ Backup restoration failed${NC}"
-                    fi
-                fi
-            else
-                echo "${RED}No valid backup found.${NC}"
-            fi
-            ;;
-        3)
-            echo
-            echo "${BOLD}Available backups:${NC}"
-            backup_index=1
-            echo "$BACKUPS" | while read -r backup_dir; do
-                if [ -n "$backup_dir" ]; then
-                    # Extract timestamp from directory name
-                    timestamp=$(echo "$backup_dir" | grep -o '[0-9]\{8\}-[0-9]\{6\}')
-                    # Convert timestamp to readable format
-                    if [ -n "$timestamp" ]; then
-                        year=$(echo "$timestamp" | cut -c1-4)
-                        month=$(echo "$timestamp" | cut -c5-6)
-                        day=$(echo "$timestamp" | cut -c7-8)
-                        hour=$(echo "$timestamp" | cut -c10-11)
-                        minute=$(echo "$timestamp" | cut -c12-13)
-                        second=$(echo "$timestamp" | cut -c14-15)
-                        readable_date="$year-$month-$day $hour:$minute:$second"
-                        
-                        # Check if the backup is valid
-                        if validate_backup "$backup_dir"; then
-                            status="${GREEN}(valid)${NC}"
-                        else
-                            status="${RED}(invalid)${NC}"
-                        fi
-                        
-                        echo "  $backup_index. ${CYAN}$backup_dir${NC} [$readable_date] $status"
-                    else
-                        echo "  $backup_index. ${CYAN}$backup_dir${NC} ${YELLOW}(unknown date)${NC}"
-                    fi
-                    backup_index=$((backup_index + 1))
-                fi
-            done
-            
-            printf "${BOLD}Enter backup number to restore (or 0 to skip): ${NC}"
-            read -r backup_number
-            
-            if [ "$backup_number" -gt 0 ] 2>/dev/null; then
-                selected_backup=$(echo "$BACKUPS" | sed -n "${backup_number}p")
-                if [ -n "$selected_backup" ]; then
-                    if restore_from_backup "$selected_backup"; then
-                        RESTORE_FROM_BACKUP=true
-                    fi
-                else
-                    echo "${RED}Invalid selection.${NC}"
-                fi
-            else
-                echo "${YELLOW}Skipping backup restoration.${NC}"
-            fi
-            ;;
-        4)
-            printf "${BOLD}Enter path to backup directory: ${NC}"
-            read -r custom_backup
-            
-            if [ -d "$custom_backup" ]; then
-                if restore_from_backup "$custom_backup"; then
-                    RESTORE_FROM_BACKUP=true
-                fi
-            else
-                echo "${RED}Directory not found: $custom_backup${NC}"
-            fi
-            ;;
-        *)
-            echo "${YELLOW}Proceeding with fresh installation.${NC}"
-            ;;
-    esac
-    
-    echo
-fi
-
-echo "${BLUE}${BOLD}Installing SSH Vault Manager...${NC}"
-echo "  • Installation directory: ${CYAN}$INSTALL_DIR${NC}"
-echo "  • Wrapper script: ${CYAN}$WRAPPER_LINK${NC}"
-
-# Ensure bin dir exists and is in PATH
-mkdir -p "$XDG_BIN_HOME"
-case ":$PATH:" in
-  *":$XDG_BIN_HOME:"*) ;;
-  *)
-    echo "Warning: $XDG_BIN_HOME is not in your PATH."
-    echo "  Add to your shell RC: export PATH=\"$XDG_BIN_HOME:\$PATH\""
-    ;;
-esac
-
-# Mirror project into INSTALL_DIR
-if [ -d "$INSTALL_DIR" ]; then
-  # The directory is emptied before copying, so refuse anything that is not
-  # empty and does not look like a previous SVM install (e.g. --install-dir ~).
-  case "$INSTALL_DIR" in
-    ""|/|"$HOME"|"$HOME/") echo "${RED}Refusing to install into '$INSTALL_DIR'.${NC}"; exit 1 ;;
-  esac
-  if [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ] && [ ! -f "$INSTALL_DIR/svm.sh" ]; then
-    echo "${RED}Refusing to overwrite '$INSTALL_DIR': it is not empty and is not an SVM installation.${NC}"
-    echo "Choose an empty directory with --install-dir."
-    exit 1
-  fi
-  rm -rf "${INSTALL_DIR:?}"/*
-  rm -rf "${INSTALL_DIR:?}"/.[!.]* 2>/dev/null || :
-  rm -rf "${INSTALL_DIR:?}"/..?* 2>/dev/null || :
 else
-  mkdir -p "$INSTALL_DIR"
+    err "bash is not installed"
+    missing=1
 fi
 
-# Initialize SVM directory structure (if not restored from backup)
-if [ "$RESTORE_FROM_BACKUP" != "true" ]; then
-    echo "Creating SVM directory structure at: $BASE_DIR"
-
-    # Create required directories
-    mkdir -p "${BASE_DIR}/logs"
-    mkdir -p "${BASE_DIR}/vaults"
-
-    # Set secure permissions
-    chmod 700 "$BASE_DIR"
-    chmod 700 "${BASE_DIR}/logs"
-    chmod 700 "${BASE_DIR}/vaults"
-
-    # Create initial security log
-    touch "${BASE_DIR}/logs/.security.log"
-    chmod 600 "${BASE_DIR}/logs/.security.log"
-
-    # Create vault registry if it doesn't exist
-    touch "${BASE_DIR}/.vault_registry"
-    chmod 600 "${BASE_DIR}/.vault_registry"
-
-    # Create a default vault for fresh installations
-    create_default_vault
+if command -v openssl >/dev/null 2>&1; then
+    if printf 'x' | openssl enc -aes-256-cbc -pbkdf2 -iter 1 -pass pass:check -out /dev/null 2>/dev/null; then
+        ok "$(openssl version | cut -d' ' -f1-2)"
+    else
+        err "$(openssl version) does not support PBKDF2; OpenSSL 1.1.1 or newer is required"
+        missing=1
+    fi
 else
-    echo "${GREEN}Using restored data directory: $BASE_DIR${NC}"
+    err "openssl is not installed"
+    missing=1
 fi
 
-# Copy the project (from the installer's own directory, so it works from any
-# current directory). The git metadata is not needed at runtime.
-cp -R "$SCRIPT_DIR"/. "$INSTALL_DIR"/
-rm -rf "${INSTALL_DIR:?}/.git"
+if command -v sshpass >/dev/null 2>&1; then
+    ok "sshpass"
+else
+    warn "sshpass not found: svm will fall back to typing passwords by hand"
+fi
 
-# Record what was installed (shown by `svm --version`)
-BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT="unknown"
-BUILD_MODIFIED="no"
-if [ "$BUILD_COMMIT" != "unknown" ] && [ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]; then
-  BUILD_MODIFIED="yes"
+if command -v git >/dev/null 2>&1; then
+    ok "git"
+else
+    warn "git not found: svm-update will not work until it is installed"
+fi
+
+[ "$missing" -eq 0 ] || die "Install the missing requirements and run the installer again."
+
+# --------------------------------------------------------------- program ---
+section "Installing the program"
+
+if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ] && [ ! -f "$INSTALL_DIR/svm.sh" ]; then
+    die "$INSTALL_DIR is not empty and is not an SVM installation; choose another --install-dir."
+fi
+
+# Copy to a staging folder first, so a failed copy leaves the old version intact
+mkdir -p "$(dirname "$INSTALL_DIR")"
+STAGE=$(mktemp -d "$(dirname "$INSTALL_DIR")/.svm-install.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+cp -R "$SCRIPT_DIR"/. "$STAGE"/
+rm -rf "${STAGE:?}/.git"
+
+BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT=unknown
+BUILD_MODIFIED=no
+if [ "$BUILD_COMMIT" != unknown ] && [ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]; then
+    BUILD_MODIFIED=yes
 fi
 {
-  echo "version=$SVM_VERSION"
-  echo "commit=$BUILD_COMMIT"
-  echo "modified=$BUILD_MODIFIED"
-  echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "source=$SCRIPT_DIR"
-} > "$INSTALL_DIR/BUILD_INFO"
+    echo "version=$VERSION"
+    echo "commit=$BUILD_COMMIT"
+    echo "modified=$BUILD_MODIFIED"
+    echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "source=$SCRIPT_DIR"
+} > "$STAGE/BUILD_INFO"
 
-# The wrappers carry the data directory; an SVM_HOME set in the environment
-# still takes precedence.
-write_wrapper() {  # <path> <target script>
-  cat > "$1" <<EOF
-#!/usr/bin/env sh
-: "\${SVM_HOME:=$BASE_DIR}"
-export SVM_HOME
-exec "$2" "\$@"
-EOF
-  chmod +x "$1"
-}
-write_wrapper "$WRAPPER_LINK" "$INSTALL_DIR/svm.sh"
-write_wrapper "${XDG_BIN_HOME}/svm-update" "$INSTALL_DIR/update.sh"
-write_wrapper "${XDG_BIN_HOME}/svm-uninstall" "$INSTALL_DIR/uninstall.sh"
+UPGRADE=false
+[ -f "$INSTALL_DIR/svm.sh" ] && UPGRADE=true
+rm -rf "$INSTALL_DIR"
+mv "$STAGE" "$INSTALL_DIR"
+chmod 755 "$INSTALL_DIR"
+trap - EXIT
 
-echo
-echo "${GREEN}${BOLD}✅ Installation complete!${NC}"
-echo "   • Version:  ${CYAN}$SVM_VERSION${NC} (commit $BUILD_COMMIT$( [ "$BUILD_MODIFIED" = yes ] && echo ', with local changes'))"
-echo "   • Code:     ${CYAN}$INSTALL_DIR${NC}"
-echo "   • Commands: ${CYAN}$(basename "$WRAPPER_LINK")${NC} (main command)"
-echo "              ${CYAN}svm-update${NC} (update utility)"
-echo "              ${CYAN}svm-uninstall${NC} (uninstall utility)"
-echo "   • Data:     ${CYAN}$BASE_DIR${NC}"
-
-if [ "$RESTORE_FROM_BACKUP" = "true" ]; then
-    echo
-    echo "${GREEN}Your vault data has been successfully restored.${NC}"
+build="commit $BUILD_COMMIT"
+[ "$BUILD_MODIFIED" = no ] || build="$build, with local changes"
+if $UPGRADE; then
+    ok "Replaced the previous version in $(short "$INSTALL_DIR") ($build)"
+else
+    ok "Copied to $(short "$INSTALL_DIR") ($build)"
 fi
 
-echo
-echo "${BLUE}Now you can run:${NC}"
-echo "• ${CYAN}$(basename "$WRAPPER_LINK")${NC} - to manage your SSH connections"
-echo "• ${CYAN}svm-update${NC} - to update SSH Vault Manager"
-echo "• ${CYAN}svm-uninstall${NC} - to safely remove SSH Vault Manager"
+# ------------------------------------------------------------------ data ---
+section "Preparing the data directory"
+
+has_data() {  # <dir>: 0 if it holds SVM vaults or a master passphrase
+    [ -f "$1/.master_check" ] || [ -f "$1/.master_hash" ] ||
+        { [ -d "$1/vaults" ] && [ -n "$(ls -A "$1/vaults" 2>/dev/null)" ]; }
+}
+
+count_vaults() {
+    n=0
+    for d in "$1"/vaults/*; do [ -d "$d" ] && n=$((n + 1)); done
+    echo "$n"
+}
+
+restore_backup() {  # <backup dir>
+    [ -d "$1/vaults" ] || die "$1 is not an SVM backup (no vaults folder)."
+    mkdir -p "$DATA_DIR"
+    cp -R "$1"/. "$DATA_DIR"/
+    chmod -R go-rwx "$DATA_DIR"
+    ok "Restored $(count_vaults "$DATA_DIR") vault(s) from $(short "$1")"
+}
+
+create_fresh_data() {
+    mkdir -p "$DATA_DIR/logs" "$DATA_DIR/vaults/default"
+    chmod 700 "$DATA_DIR" "$DATA_DIR/logs" "$DATA_DIR/vaults" "$DATA_DIR/vaults/default"
+    echo "default|$(date '+%Y-%m-%d %H:%M:%S')|$(id -un)" > "$DATA_DIR/.vault_registry"
+    echo "default" > "$DATA_DIR/.current_vault"
+    chmod 600 "$DATA_DIR/.vault_registry" "$DATA_DIR/.current_vault"
+    ok "Created $(short "$DATA_DIR") with an empty vault named 'default'"
+}
+
+# Backups made by svm-uninstall (newest first), only ones that hold vaults
+find_backups() {
+    for b in "$HOME"/svm-backup-*; do
+        [ -d "$b/vaults" ] && echo "$b"
+    done | sort -r
+}
+
+if [ -n "$RESTORE_DIR" ]; then
+    has_data "$DATA_DIR" && die "$(short "$DATA_DIR") already contains vaults; move it away before restoring."
+    restore_backup "$RESTORE_DIR"
+elif has_data "$DATA_DIR"; then
+    ok "Kept the existing data ($(count_vaults "$DATA_DIR") vault(s))"
+else
+    backups=$(find_backups)
+    choice=""
+    if [ -n "$backups" ] && [ -t 0 ]; then
+        printf '  Found backups from a previous installation:\n'
+        i=0
+        echo "$backups" | while IFS= read -r b; do
+            i=$((i + 1))
+            printf '    %d  %s  (%s vault(s))\n' "$i" "$(short "$b")" "$(count_vaults "$b")"
+        done
+        printf '  Restore one? Enter its number, or press Enter for a fresh start: '
+        read -r choice || choice=""
+    fi
+    case "$choice" in
+        ''|0) create_fresh_data ;;
+        *[!0-9]*) warn "Not a number; starting fresh"; create_fresh_data ;;
+        *)
+            picked=$(echo "$backups" | sed -n "${choice}p")
+            if [ -n "$picked" ]; then
+                restore_backup "$picked"
+            else
+                warn "No backup number $choice; starting fresh"
+                create_fresh_data
+            fi
+            ;;
+    esac
+fi
+
+# -------------------------------------------------------------- commands ---
+section "Creating commands"
+mkdir -p "$BIN_DIR"
+
+# Each command remembers where SVM lives. An SVM_HOME set in the
+# environment still takes precedence over the data directory.
+write_command() {  # <path> <interpreter> <script>
+    cat > "$1" <<EOF
+#!/bin/sh
+# SSH Vault Manager command, created by install.sh
+: "\${SVM_HOME:=$DATA_DIR}"
+SVM_INSTALL_DIR="$INSTALL_DIR"
+SVM_WRAPPER="$WRAPPER_LINK"
+export SVM_HOME SVM_INSTALL_DIR SVM_WRAPPER
+exec $2 "$INSTALL_DIR/$3" "\$@"
+EOF
+    chmod 755 "$1"
+    ok "$(short "$1")"
+}
+write_command "$WRAPPER_LINK" bash svm.sh
+write_command "$BIN_DIR/svm-update" bash update.sh
+write_command "$BIN_DIR/svm-uninstall" sh uninstall.sh
+
+# ------------------------------------------------------------------ done ---
+section "Done"
+kv "version" "$VERSION ($build)"
+cmd=$(basename "$WRAPPER_LINK")
+case ":$PATH:" in
+    *":$BIN_DIR:"*)
+        printf '\n  Run %s%s%s to start. The first run asks you to choose a master passphrase.\n' "$C_BOLD" "$cmd" "$C_OFF"
+        ;;
+    *)
+        printf '\n'
+        warn "$(short "$BIN_DIR") is not in your PATH. Add this line to your shell profile:"
+        path_dir=$BIN_DIR
+        case "$BIN_DIR" in "$HOME"/*) path_dir="\$HOME/${BIN_DIR#"$HOME"/}" ;; esac
+        printf '         export PATH="%s:$PATH"\n' "$path_dir"
+        hint "Until then, run $WRAPPER_LINK"
+        ;;
+esac
+hint "Update with svm-update, remove with svm-uninstall."

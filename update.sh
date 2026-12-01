@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # ============================================================================
-# SSH Vault Manager Updater
+# SSH Vault Manager - updater (run it as: svm-update)
 # ============================================================================
-# This script updates SSH Vault Manager, preserving configurations and data.
-# It performs version checks, backup, and provides rollback capabilities.
-# Follow secure practices and handle errors gracefully.
+# Downloads the latest version, compares it with the installed one (version
+# and commit) and replaces the program files when there is something new.
+# Vaults and settings are not touched. The previous program files are copied
+# to ~/svm-backup-before-update-<date>, and each run is logged to
+# ~/svm-update-log-<date>.log.
+#
+# Usage: svm-update [--dry-run] [--force] [--quiet] [--repo-url URL]
+#                   [--install-dir DIR]        (--help for details)
 # ============================================================================
-
-# Exit on error or undefined var
 set -eu
 
 # Interrupt handling is set up once the temp download directory exists
 
-# Default XDG locations
 : "${XDG_DATA_HOME:=${HOME}/.local/share}"
 : "${XDG_BIN_HOME:=${HOME}/.local/bin}"
 
-INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
+# The svm-update command sets SVM_INSTALL_DIR to the directory chosen at install
+INSTALL_DIR="${SVM_INSTALL_DIR:-${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}}"
 WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
 BACKUP_DIR="$HOME/svm-backup-before-update-$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$HOME/svm-update-log-$(date +%Y%m%d-%H%M%S).log"
@@ -28,11 +31,9 @@ QUIET_MODE=false
 DRY_RUN=false
 UPDATE_SUMMARY=""
 
-# Initialize variables
 CURRENT_VERSION=""
 LATEST_VERSION=""
 
-# Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
@@ -41,7 +42,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-# Log function
+# Print a message (unless --quiet) and append it to the log file
 log() {
     if [ "$QUIET_MODE" != "true" ]; then
         echo -e "$1" | tee -a "$LOG_FILE"
@@ -50,14 +51,12 @@ log() {
     fi
 }
 
-# Error handling
 error_exit() {
     log "${RED}❌ $1${NC}"
     log "See log file: $LOG_FILE"
     exit 1
 }
 
-# Parse command line arguments
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --install-dir)
@@ -87,13 +86,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# Print dry-run notice if enabled
 if [ "$DRY_RUN" = "true" ]; then
     log "${YELLOW}🔍 DRY RUN MODE: This is a trial run. No changes will be made.${NC}"
     log ""
 fi
 
-# Validate installation directory
 if [ ! -d "$INSTALL_DIR" ]; then
     error_exit "Installation directory not found: $INSTALL_DIR"
 fi
@@ -116,7 +113,7 @@ version_lt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
 }
 
-# Check current version
+# Installed version
 log "${BLUE}Checking installed version...${NC}"
 if [ -f "$INSTALL_DIR/VERSION" ]; then
     CURRENT_VERSION=$(read_version "$INSTALL_DIR/VERSION")
@@ -127,7 +124,6 @@ else
     error_exit "Cannot determine current version"
 fi
 
-# Validate repository
 if ! git ls-remote --quiet "$REPO_URL" >/dev/null 2>&1; then
     error_exit "Invalid repository URL or repository not accessible: $REPO_URL"
 fi
@@ -142,7 +138,7 @@ LATEST_VERSION=$(read_version "$TMP_DIR/VERSION")
 LATEST_COMMIT=$(git -C "$TMP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
 log "Latest:    ${GREEN}$LATEST_VERSION${NC} (commit $LATEST_COMMIT)"
 
-# Decide
+# Up to date, older, or newer?
 if [ "$LATEST_VERSION" = "$CURRENT_VERSION" ] && [ "$LATEST_COMMIT" = "$CURRENT_COMMIT" ] && [ "$FORCE_UPDATE" != "true" ]; then
     log "${GREEN}Already up to date ($CURRENT_VERSION).${NC} Use --force to reinstall."
     exit 0
@@ -174,7 +170,7 @@ mkdir -p "$BACKUP_DIR" || error_exit "Failed to create backup directory"
 cp -r "$INSTALL_DIR/." "$BACKUP_DIR/" || error_exit "Failed to create backup"
 log "${GREEN}Backup created at: $BACKUP_DIR${NC}"
 
-# Update
+# Replace the program files
 log "${BLUE}Installing $LATEST_VERSION...${NC}"
 rm -rf "${INSTALL_DIR:?}"/*
 cp -R "$TMP_DIR"/* "$INSTALL_DIR"/ || error_exit "Failed to update files"

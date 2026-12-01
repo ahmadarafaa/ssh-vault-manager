@@ -1,401 +1,306 @@
-#!/usr/bin/env sh
-
+#!/bin/sh
 # ============================================================================
-# SSH Vault Manager Uninstaller
+# SSH Vault Manager - uninstaller (run it as: svm-uninstall)
 # ============================================================================
-# This script safely removes SSH Vault Manager components installed by install.sh
-# It removes application files, wrapper scripts, and optionally data files.
-# Supports interactive mode with backup options for vault data.
+# Removes the program and the svm, svm-update and svm-uninstall commands.
+# Your vaults and logs are kept unless you choose otherwise.
+#
+# Usage: svm-uninstall [options]
+#
+#   --keep-data         keep vaults and logs (the default)
+#   --backup [DIR]      copy vaults and logs to DIR, then delete them
+#                       (default DIR: ~/svm-backup-<date>; install.sh can restore it)
+#   --delete-data       securely delete vaults and logs, without a backup
+#   -y, --yes           do not ask for confirmation (--force is the same)
+#   --install-dir DIR   program directory, if it is not the one svm-uninstall knows
+#   --wrapper PATH      path of the 'svm' command, likewise
+#   -h, --help          show this help
+#
+# The master passphrase is asked for before anything is removed.
 # ============================================================================
-
-# Exit on error or undefined var
 set -eu
 
-# Default XDG locations (same as install.sh)
-: "${XDG_DATA_HOME:=${HOME}/.local/share}"
-: "${XDG_BIN_HOME:=${HOME}/.local/bin}"
+# Everything runs inside main(), so the whole script is read before the
+# program directory (which contains this file) is removed.
+main() {
+    : "${XDG_DATA_HOME:=$HOME/.local/share}"
+    : "${XDG_BIN_HOME:=$HOME/.local/bin}"
+    # The svm-uninstall command sets these to the directories chosen at install
+    INSTALL_DIR="${SVM_INSTALL_DIR:-${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}}"
+    WRAPPER_LINK="${SVM_WRAPPER:-${WRAPPER_LINK:-$XDG_BIN_HOME/svm}}"
+    DATA_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-$HOME/.svm}}"
+    DATA_ACTION=""          # keep | backup | delete
+    BACKUP_DIR=""
+    ASSUME_YES=false
 
-# Default paths (same as install.sh)
-INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
-WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
-# Data directory: SVM_HOME (set by the svm-uninstall wrapper), the older
-# SVM_CONFIG_DIR, or ~/.svm
-DATA_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-${HOME}/.svm}}"
-case "$DATA_DIR" in "~"|"~/"*) DATA_DIR="$HOME${DATA_DIR#\~}" ;; esac
-case "$DATA_DIR" in
-  /|"$HOME"|"$HOME/") echo "Refusing to treat '$DATA_DIR' as the SVM data directory." >&2; exit 1 ;;
-esac
-BACKUP_DIR=""
-DEFAULT_BACKUP_DIR="${HOME}/svm-backup-$(date +%Y%m%d-%H%M%S)"
+    setup_output
 
-# Number of shred passes for secure deletion
-SHRED_PASSES=3
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep-data)   DATA_ACTION=keep; shift ;;
+            --delete-data) DATA_ACTION=delete; shift ;;
+            --backup)
+                DATA_ACTION=backup; shift
+                if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then BACKUP_DIR=$1; shift; fi
+                ;;
+            -y|--yes|--force) ASSUME_YES=true; shift ;;
+            --install-dir) need_value "$1" $#; INSTALL_DIR=$2; shift 2 ;;
+            --wrapper)     need_value "$1" $#; WRAPPER_LINK=$2; shift 2 ;;
+            -h|--help)     usage 0 ;;
+            *)             err "Unknown option: $1"; usage 1 >&2 ;;
+        esac
+    done
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m' # No Color
+    INSTALL_DIR=$(abs_path "$INSTALL_DIR")
+    WRAPPER_LINK=$(abs_path "$WRAPPER_LINK")
+    DATA_DIR=$(abs_path "$DATA_DIR")
+    BIN_DIR=$(dirname "$WRAPPER_LINK")
+    case "$DATA_DIR" in /|"$HOME") die "Refusing to treat $DATA_DIR as the SVM data directory." ;; esac
+    case "$INSTALL_DIR" in /|"$HOME") die "Refusing to remove $INSTALL_DIR." ;; esac
 
-
-# Verify master passphrase before proceeding
-echo "${BLUE}🔐 Verifying master passphrase${NC}"
-echo "${YELLOW}This helps prevent accidental or unauthorized removal of SSH Vault Manager${NC}"
-echo
-
-# Self-contained passphrase verification function
-# Parameters must match SVM_CHECK_* in lib/encryption.sh.
-verify_uninstall_passphrase() {
-    if [ ! -f "$DATA_DIR/.master_check" ] && [ ! -f "$DATA_DIR/.master_hash" ]; then
-        echo "${RED}❌ Master passphrase file not found. Uninstallation requires a valid installation.${NC}"
-        return 1
+    COMMANDS="$WRAPPER_LINK $BIN_DIR/svm-update $BIN_DIR/svm-uninstall"
+    if [ ! -f "$INSTALL_DIR/svm.sh" ] && ! any_command_exists; then
+        err "SSH Vault Manager is not installed in $(short "$INSTALL_DIR")."
+        hint "If it is somewhere else, use --install-dir and --wrapper (see --help)."
+        exit 1
+    fi
+    if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ] && [ ! -f "$INSTALL_DIR/svm.sh" ]; then
+        die "$INSTALL_DIR does not look like an SVM installation; not touching it."
     fi
 
-    # Read the passphrase (no -r, matching how svm reads it)
-    printf "Enter master passphrase to confirm uninstallation: "
-    stty -echo
-    # shellcheck disable=SC2162
-    read input_pass
-    stty echo
-    printf "\n"
+    section "Uninstalling SSH Vault Manager"
+    kv "program" "$(short "$INSTALL_DIR")"
+    kv "commands" "$(short "$WRAPPER_LINK"), svm-update, svm-uninstall"
+    kv "data" "$(short "$DATA_DIR")"
 
-    result=1
-    if [ -f "$DATA_DIR/.master_check" ]; then
-        # PBKDF2 verifier: the passphrase goes in on stdin, never argv.
-        check=$(printf '%s' "$input_pass" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
-            -md sha512 -in "$DATA_DIR/.master_check" -pass stdin 2>/dev/null) || check=""
-        [ "$check" = "SVM-MASTER-CHECK-V1" ] && result=0
-        check=""
-    else
-        # Legacy unsalted SHA-256 hash (svm migrates it on the next login)
-        input_hash=$(printf "%s" "$input_pass" | openssl dgst -sha256 | awk '{print $NF}')
-        stored_hash=$(cat "$DATA_DIR/.master_hash")
-        [ "$input_hash" = "$stored_hash" ] && result=0
-    fi
-
-    # Clear the passphrase from memory
-    input_pass=""
-    return $result
-}
-
-# Verify the master passphrase
-if ! verify_uninstall_passphrase; then
-    echo "${RED}❌ Master passphrase verification failed. Uninstallation aborted.${NC}"
-    exit 1
-fi
-
-echo "${GREEN}✓ Master passphrase verified successfully${NC}"
-echo "${YELLOW}Proceeding with uninstallation...${NC}"
-echo
-
-# Secure deletion function
-secure_delete() {
-    local path="$1"
-    if [ -d "$path" ]; then
-        find "$path" -type f -exec shred -zfu -n "$SHRED_PASSES" {} \; 2>/dev/null || true
-        rm -rf "$path"  # Remove empty directories after secure file deletion
-    elif [ -f "$path" ]; then
-        shred -zfu -n "$SHRED_PASSES" "$path" 2>/dev/null || true
-    fi
-}
-
-# Backup function
-backup_data() {
-    local source="$1"
-    local destination="$2"
-    
-    # Create destination directory if it doesn't exist
-    mkdir -p "$destination"
-    
-    # Show what's being backed up
-    echo "${BLUE}Backing up data from: $source${NC}"
-    if [ -d "$source/vaults" ]; then
-        local vault_count=0
-        for vault_dir in "$source/vaults"/*; do
-            if [ -d "$vault_dir" ]; then
-                local vault_name=$(basename "$vault_dir")
-                echo "  • Backing up vault: $vault_name"
-                vault_count=$((vault_count + 1))
-            fi
-        done
-        echo "${CYAN}Total vaults to backup: $vault_count${NC}"
-    fi
-    
-    # Copy files using cp -a to preserve permissions
-    if cp -a "$source/." "$destination" 2>/dev/null; then
-        echo "${GREEN}✅ Data successfully backed up to: $destination${NC}"
-        
-        # Verify backup
-        if [ -d "$destination/vaults" ]; then
-            local backed_up_count=0
-            for vault_dir in "$destination/vaults"/*; do
-                if [ -d "$vault_dir" ]; then
-                    backed_up_count=$((backed_up_count + 1))
-                fi
-            done
-            echo "${GREEN}✓ Verified: $backed_up_count vault(s) backed up${NC}"
+    HAS_DATA=false
+    is_svm_data "$DATA_DIR" && HAS_DATA=true
+    if ! $HAS_DATA; then
+        DATA_ACTION=keep
+        if [ -d "$DATA_DIR" ]; then
+            hint "No SVM vaults found in $(short "$DATA_DIR"); it will be left alone."
         fi
-        
-        return 0
-    else
-        echo "${RED}❌ Failed to backup data to: $destination${NC}"
-        return 1
-    fi
-}
-
-# Print usage
-usage() {
-  echo "Usage: $0 [--keep-data] [--force] [--backup [DIR]] [--install-dir DIR] [--wrapper PATH]"
-  echo
-  echo "  --keep-data        Keep user data (vaults and settings)"
-  echo "  --force            Skip confirmation prompt"
-  echo "  --backup [DIR]     Backup data before removal (to specified dir or default: $DEFAULT_BACKUP_DIR)"
-  echo "  --install-dir DIR  Installation directory to remove (default: $INSTALL_DIR)"
-  echo "  --wrapper PATH     Wrapper link to remove (default: $WRAPPER_LINK)"
-  echo "  -h, --help         Show this help and exit"
-  echo
-  echo "Without --force, the script runs in interactive mode and guides you through options."
-  exit 1
-}
-
-# Parse arguments
-KEEP_DATA=false
-FORCE=false
-BACKUP_DATA=false
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --keep-data)
-      KEEP_DATA=true; shift ;;
-    --force)
-      FORCE=true; shift ;;
-    --install-dir)
-      INSTALL_DIR="$2"; shift 2 ;;
-    --wrapper)
-      WRAPPER_LINK="$2"; shift 2 ;;
-    --backup)
-      BACKUP_DATA=true
-      if [ -n "$2" ] && [ "${2#-}" = "$2" ]; then
-        BACKUP_DIR="$2"; shift 2
-      else
-        BACKUP_DIR="$DEFAULT_BACKUP_DIR"; shift
-      fi
-      ;;
-    -h|--help)
-      usage ;;
-    *)
-      echo "Unknown option: $1"; usage ;;
-  esac
-done
-
-# Check if SVM is actually installed
-if [ ! -e "$WRAPPER_LINK" ] && [ ! -d "$INSTALL_DIR" ]; then
-  echo "${YELLOW}${BOLD}⚠️ SSH Vault Manager does not appear to be installed${NC}"
-  echo "Could not find installation at:"
-  echo "  • Wrapper script: ${CYAN}$WRAPPER_LINK${NC}"
-  echo "  • Installation directory: ${CYAN}$INSTALL_DIR${NC}"
-  echo
-  echo "If SSH Vault Manager is installed in a non-standard location, please specify:"
-  echo "  • ${BOLD}--wrapper PATH${NC} - Path to the wrapper script"
-  echo "  • ${BOLD}--install-dir DIR${NC} - Path to the installation directory"
-  echo
-  echo "${BLUE}Nothing to uninstall. Exiting.${NC}"
-  exit 0
-fi
-
-# Interactive mode unless --force is used
-if [ "$FORCE" != "true" ]; then
-  echo "${BOLD}${BLUE}=== SSH Vault Manager Uninstaller ===${NC}"
-  echo
-  echo "This utility will uninstall SSH Vault Manager from your system."
-  echo "${CYAN}Installation details:${NC}"
-  echo "  • Installation directory: $INSTALL_DIR"
-  echo "  • Wrapper script: $WRAPPER_LINK"
-  echo "  • Data directory: $DATA_DIR"
-  
-  # First prompt - data handling
-  if [ "$KEEP_DATA" != "true" ] && [ "$BACKUP_DATA" != "true" ]; then
-    echo
-    echo "${YELLOW}Your vault data contains sensitive information about your servers.${NC}"
-    echo "${BOLD}What would you like to do with your data?${NC}"
-    echo "${CYAN}  1. ${NC}Keep data in current location"
-    echo "${CYAN}  2. ${NC}Backup data to another location"
-    echo "${CYAN}  3. ${NC}Securely delete data"
-    printf "${BOLD}Enter option [1-3] (default: 1): ${NC}"
-    read -r option_number
-    
-    case "$option_number" in
-      1)
-        KEEP_DATA=true
-        echo "${GREEN}• Your data will be kept at: $DATA_DIR${NC}"
-        ;;
-      2)
-        BACKUP_DATA=true
-        echo
-        echo "${CYAN}Backup location options:${NC}"
-        echo "  1. Use default location: $DEFAULT_BACKUP_DIR"
-        echo "  2. Specify custom location"
-        printf "${BOLD}Enter option [1-2] (default: 1): ${NC}"
-        read -r backup_option
-        
-        if [ "$backup_option" = "2" ]; then
-          printf "${BOLD}Enter custom backup location: ${NC}"
-          read -r backup_location
-          if [ -n "$backup_location" ]; then
-            BACKUP_DIR="$backup_location"
-          else
-            echo "${YELLOW}No location specified, using default.${NC}"
-            BACKUP_DIR="$DEFAULT_BACKUP_DIR"
-          fi
+    elif [ -z "$DATA_ACTION" ]; then
+        if [ -t 0 ] && ! $ASSUME_YES; then
+            ask_data_action
         else
-          BACKUP_DIR="$DEFAULT_BACKUP_DIR"
+            DATA_ACTION=keep
         fi
-        echo "${GREEN}• Your data will be backed up to: $BACKUP_DIR${NC}"
-        ;;
-      3)
-        echo "${YELLOW}• Your data will be securely deleted${NC}"
-        ;;
-      *)
-        echo "${GREEN}• Default: Keeping your data for safety${NC}"
-        KEEP_DATA=true
-        ;;
+    fi
+    if [ "$DATA_ACTION" = backup ]; then
+        BACKUP_DIR=$(abs_path "${BACKUP_DIR:-$HOME/svm-backup-$(date +%Y%m%d-%H%M%S)}")
+        case "$BACKUP_DIR/" in
+            "$DATA_DIR/"*) die "The backup cannot be inside the data directory." ;;
+        esac
+        if [ -e "$BACKUP_DIR" ] && [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ]; then
+            die "$BACKUP_DIR already exists and is not empty; choose another backup folder."
+        fi
+    fi
+
+    printf '\n'
+    case "$DATA_ACTION" in
+        keep)   if $HAS_DATA; then info "Vaults and logs will be kept in $(short "$DATA_DIR")."; fi ;;
+        backup) info "Vaults and logs will be copied to $(short "$BACKUP_DIR"), then deleted." ;;
+        delete) warn "Vaults and logs will be deleted for good. This cannot be undone." ;;
     esac
-  else
-    if [ "$KEEP_DATA" = "true" ]; then
-      echo "${GREEN}• Your data will be kept at: $DATA_DIR${NC}"
-    elif [ "$BACKUP_DATA" = "true" ]; then
-      echo "${GREEN}• Your data will be backed up to: $BACKUP_DIR${NC}"
-    fi
-  fi
-  
-  # Secure deletion confirmation
-  if [ "$KEEP_DATA" != "true" ]; then
-    echo
-    echo "${YELLOW}Data will be securely erased using shred with $SHRED_PASSES passes.${NC}"
-    if [ "$BACKUP_DATA" != "true" ]; then
-      echo "${RED}WARNING: This operation is irreversible.${NC}"
-    fi
-  fi
-  
-  # Final confirmation
-  echo
-  echo "${BOLD}Are you ready to continue with uninstallation?${NC}"
-  printf "${BOLD}Continue? [y/N]: ${NC}"
-  read -r confirm_input
-  
-  # Convert to lowercase for case-insensitive comparison
-  confirm_input_lower=$(echo "$confirm_input" | tr '[:upper:]' '[:lower:]')
-  
-  if [ "$confirm_input_lower" = "y" ] || [ "$confirm_input_lower" = "yes" ]; then
-    echo "${GREEN}Proceeding with uninstallation...${NC}"
-  else
-    echo "${YELLOW}Uninstallation cancelled.${NC}"
-    exit 0
-  fi
-fi
 
-# Begin uninstallation
-echo
-echo "${BLUE}${BOLD}Uninstalling SSH Vault Manager...${NC}"
-echo
+    verify_passphrase
 
-# Backup data if requested
-if [ "$BACKUP_DATA" = "true" ] && [ -d "$DATA_DIR" ]; then
-  echo "📦 Backing up your data..."
-  if backup_data "$DATA_DIR" "$BACKUP_DIR"; then
-    # Verification step
-    if [ -d "$BACKUP_DIR/vaults" ] || [ -f "$BACKUP_DIR/.vault_registry" ]; then
-      echo "${GREEN}✓ Backup verified successfully${NC}"
+    if ! $ASSUME_YES; then
+        printf '  Uninstall now? [y/N] '
+        read -r answer || answer=""
+        case "$answer" in
+            y|Y|yes|YES|Yes) ;;
+            *) info "Cancelled. Nothing was changed."; exit 0 ;;
+        esac
+    fi
+
+    section "Removing"
+    if [ "$DATA_ACTION" = backup ]; then
+        mkdir -p "$BACKUP_DIR"
+        chmod 700 "$BACKUP_DIR"
+        cp -R "$DATA_DIR"/. "$BACKUP_DIR"/ || die "Backup failed; nothing was removed."
+        rm -rf "$BACKUP_DIR/tmp"
+        [ "$(count_vaults "$BACKUP_DIR")" = "$(count_vaults "$DATA_DIR")" ] ||
+            die "The backup looks incomplete; nothing was removed. Check $BACKUP_DIR."
+        ok "Backed up $(count_vaults "$BACKUP_DIR") vault(s) to $(short "$BACKUP_DIR")"
+    fi
+
+    for c in $COMMANDS; do
+        if [ -f "$c" ] && grep -qF "$INSTALL_DIR" "$c" 2>/dev/null; then
+            rm -f "$c"
+            ok "Removed $(short "$c")"
+        fi
+    done
+
+    if [ -d "$INSTALL_DIR" ]; then
+        rm -rf "$INSTALL_DIR"
+        ok "Removed $(short "$INSTALL_DIR")"
+    fi
+
+    # Decrypted temporary files of svm sessions, if any were left behind
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR/svm" ]; then
+        wipe "$XDG_RUNTIME_DIR/svm"
+    fi
+    [ -d "$DATA_DIR/tmp" ] && wipe "$DATA_DIR/tmp"
+
+    case "$DATA_ACTION" in
+        keep)
+            if $HAS_DATA; then
+                ok "Kept vaults and logs in $(short "$DATA_DIR")"
+            fi
+            ;;
+        backup|delete)
+            wipe "$DATA_DIR"
+            ok "Deleted $(short "$DATA_DIR")"
+            ;;
+    esac
+
+    section "Done"
+    info "SSH Vault Manager has been uninstalled."
+    case "$DATA_ACTION" in
+        keep)   if $HAS_DATA; then hint "Reinstalling with install.sh picks up the kept vaults."; fi ;;
+        backup) hint "To restore later: sh install.sh --restore $BACKUP_DIR" ;;
+    esac
+    if ! $SHRED_OK; then
+        warn "shred is not available, so deleted files were not overwritten first."
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------- output ---
+setup_output() {
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${SVM_NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+        C_RED=$(printf '\033[31m'); C_GREEN=$(printf '\033[32m'); C_YELLOW=$(printf '\033[33m')
+        C_BLUE=$(printf '\033[34m'); C_BOLD=$(printf '\033[1m'); C_DIM=$(printf '\033[2m'); C_OFF=$(printf '\033[0m')
     else
-      echo "${YELLOW}⚠️ Backup completed but verification could not confirm all critical files.${NC}"
-      echo "   Please check the backup manually."
-      
-      echo
-      echo "${BOLD}How would you like to proceed?${NC}"
-      echo "${CYAN}  1. ${NC}Continue with uninstallation (keep original data)"
-      echo "${CYAN}  2. ${NC}Continue with uninstallation (delete original data)"
-      echo "${CYAN}  3. ${NC}Cancel uninstallation"
-      printf "${BOLD}Enter option [1-3] (default: 1): ${NC}"
-      read -r backup_proceed_option
-      
-      case "$backup_proceed_option" in
+        C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_BOLD=""; C_DIM=""; C_OFF=""
+    fi
+    SHRED_OK=true
+}
+section() { printf '\n%s%s==>%s %s%s%s\n' "$C_BOLD" "$C_BLUE" "$C_OFF" "$C_BOLD" "$*" "$C_OFF"; }
+ok()      { printf '  %sok%s   %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+warn()    { printf '  %swarn%s %s\n' "$C_YELLOW" "$C_OFF" "$*"; }
+err()     { printf '  %serr%s  %s\n' "$C_RED" "$C_OFF" "$*" >&2; }
+info()    { printf '  %s\n' "$*"; }
+hint()    { printf '  %s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
+kv()      { printf '  %-10s %s\n' "$1" "$2"; }
+die()     { err "$*"; exit 1; }
+
+usage() {
+    sed -n '8,19p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+need_value() { [ "$2" -ge 2 ] || die "$1 needs a value (see --help)"; }
+
+short() {
+    case "$1" in
+        "$HOME") printf '~' ;;
+        "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+abs_path() {
+    p=$1
+    case "$p" in
+        "~") p=$HOME ;;
+        "~/"*) p="$HOME/${p#"~/"}" ;;
+    esac
+    case "$p" in
+        /*) ;;
+        *) p="$(pwd)/$p" ;;
+    esac
+    while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done
+    printf '%s\n' "$p"
+}
+
+# --------------------------------------------------------------- helpers ---
+any_command_exists() {
+    for c in $COMMANDS; do [ -f "$c" ] && return 0; done
+    return 1
+}
+
+is_svm_data() {
+    [ -f "$1/.master_check" ] || [ -f "$1/.master_hash" ] ||
+        [ -f "$1/.vault_registry" ] || [ -d "$1/vaults" ]
+}
+
+count_vaults() {
+    n=0
+    for d in "$1"/vaults/*; do [ -d "$d" ] && n=$((n + 1)); done
+    echo "$n"
+}
+
+# Overwrite files before deleting them when shred is available
+wipe() {
+    if command -v shred >/dev/null 2>&1; then
+        find "$1" -type f -exec shred -zfu -n 3 {} + 2>/dev/null || true
+    else
+        SHRED_OK=false
+    fi
+    rm -rf "$1"
+}
+
+ask_data_action() {
+    printf '\n  What should happen to your vaults and logs?\n'
+    printf '    1  Keep them in %s (default)\n' "$(short "$DATA_DIR")"
+    printf '    2  Back them up to another folder, then delete them\n'
+    printf '    3  Delete them for good\n'
+    printf '  Choice [1]: '
+    read -r choice || choice=""
+    case "$choice" in
         2)
-          echo "${YELLOW}Will proceed with deleting original data.${NC}"
-          ;;
-        3)
-          echo "${YELLOW}Uninstallation cancelled.${NC}"
-          exit 0
-          ;;
-        *)
-          echo "${GREEN}Will keep original data for safety.${NC}"
-          KEEP_DATA=true
-          ;;
-      esac
-    fi
-  else
-    echo "${RED}Failed to create backup. Aborting data removal for safety.${NC}"
-    KEEP_DATA=true
-  fi
-  echo
-fi
+            DATA_ACTION=backup
+            default_backup="$HOME/svm-backup-$(date +%Y%m%d-%H%M%S)"
+            printf '  Backup folder [%s]: ' "$(short "$default_backup")"
+            read -r BACKUP_DIR || BACKUP_DIR=""
+            BACKUP_DIR=${BACKUP_DIR:-$default_backup}
+            ;;
+        3) DATA_ACTION=delete ;;
+        *) DATA_ACTION=keep ;;
+    esac
+}
 
-# Remove all wrapper scripts
-echo "Removing wrapper scripts..."
-for wrapper in "${WRAPPER_LINK}" "${XDG_BIN_HOME}/svm-update" "${XDG_BIN_HOME}/svm-uninstall"; do
-  if [ -L "$wrapper" ] || [ -f "$wrapper" ]; then
-    rm -f "$wrapper"
-    echo "✅ Removed wrapper script: $wrapper"
-  else
-    echo "ℹ️ Wrapper script not found at: $wrapper"
-  fi
-done
-
-# Remove installation directory
-if [ -d "$INSTALL_DIR" ]; then
-  echo "🗑️ Removing installation directory..."
-  secure_delete "$INSTALL_DIR"
-  echo "✅ Securely removed installation directory: $INSTALL_DIR"
-else
-  echo "ℹ️ Installation directory not found at: $INSTALL_DIR"
-fi
-
-# Handle data directory based on user choice
-if [ "$KEEP_DATA" != "true" ]; then
-  if [ -d "$DATA_DIR" ]; then
-    # Safety check to ensure it's an SVM data directory
-    if [ -f "$DATA_DIR/.vault_registry" ] || [ -d "$DATA_DIR/vaults" ]; then
-      echo "🗑️ Securely removing user data directory..."
-      secure_delete "$DATA_DIR"
-      echo "✅ Securely removed user data directory: $DATA_DIR"
+# Same check as svm (see SVM_CHECK_* in lib/encryption.sh)
+verify_passphrase() {
+    if [ -f "$DATA_DIR/.master_check" ] || [ -f "$DATA_DIR/.master_hash" ]; then
+        :
     else
-      echo "${YELLOW}⚠️ $DATA_DIR doesn't look like an SVM data directory. Not removing.${NC}"
-      echo "   To remove it manually, you can use: shred -zfu -n $SHRED_PASSES $DATA_DIR/* && rm -rf $DATA_DIR"
+        return 0    # svm was never started, so there is no passphrase yet
     fi
-  else
-    echo "ℹ️ User data directory not found at: $DATA_DIR"
-  fi
-else
-  echo "📁 Keeping user data at: $DATA_DIR"
-fi
 
-echo
-echo "${GREEN}${BOLD}SSH Vault Manager has been uninstalled.${NC}"
+    printf '\n'
+    printf '  Master passphrase: '
+    if [ -t 0 ]; then
+        trap 'stty echo 2>/dev/null; printf "\n"; exit 130' INT TERM HUP
+        stty -echo
+    fi
+    # No -r, matching how svm reads the passphrase
+    # shellcheck disable=SC2162
+    read pass || pass=""
+    if [ -t 0 ]; then
+        stty echo
+        trap - INT TERM HUP
+    fi
+    printf '\n'
 
-# Final status message
-if [ "$KEEP_DATA" = "true" ]; then
-  echo "📁 Your data has been preserved at: $DATA_DIR"
-elif [ "$BACKUP_DATA" = "true" ]; then
-  echo "📦 Your data has been backed up to: $BACKUP_DIR"
-  if [ -d "$DATA_DIR" ]; then
-    echo "${YELLOW}Note: Original data directory still exists at: $DATA_DIR${NC}"
-  fi
-else
-  echo "🔒 Your data has been securely erased."
-fi
+    matched=false
+    if [ -f "$DATA_DIR/.master_check" ]; then
+        # The passphrase goes to openssl on stdin, never on the command line
+        check=$(printf '%s\n' "$pass" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -md sha512 -in "$DATA_DIR/.master_check" -pass stdin 2>/dev/null) || check=""
+        [ "$check" = "SVM-MASTER-CHECK-V1" ] && matched=true
+    else
+        # Older installs: unsalted SHA-256 hash (svm upgrades it at the next login)
+        hash=$(printf '%s' "$pass" | openssl dgst -sha256 | awk '{print $NF}')
+        [ "$hash" = "$(cat "$DATA_DIR/.master_hash")" ] && matched=true
+    fi
+    pass=""; check=""; hash=""
 
-echo
-echo "${BLUE}Thank you for using SSH Vault Manager!${NC}"
+    $matched || die "Wrong master passphrase. Nothing was changed."
+    ok "Passphrase verified"
+}
 
+main "$@"; exit $?
