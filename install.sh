@@ -17,8 +17,8 @@
 # Running it again upgrades the program in place; existing vaults are kept.
 #
 # What it does:
-#   1. Checks the requirements (bash 4+, openssl with PBKDF2; sshpass and git
-#      are optional)
+#   1. Checks the requirements (bash 4+, openssl with PBKDF2; sshpass, rclone
+#      and git are optional)
 #   2. Copies the program to the install directory
 #   3. Prepares the data directory: keeps existing data, restores a backup,
 #      or creates an empty "default" vault
@@ -158,6 +158,12 @@ if command -v sshpass >/dev/null 2>&1; then
     ok "sshpass"
 else
     warn "sshpass not found: svm will fall back to typing passwords by hand"
+fi
+
+if command -v rclone >/dev/null 2>&1; then
+    ok "rclone"
+else
+    warn "rclone not found: needed only to sync vaults with Google Drive"
 fi
 
 if command -v git >/dev/null 2>&1; then

@@ -41,6 +41,8 @@ SVM gives them one encrypted home:
 - **Search**: within a vault, or across all of them at once.
 - **Import and export**: move vaults between machines, encrypted with a new
   passphrase (or as plain text, if you insist and confirm).
+- **Google Drive sync**: keep encrypted copies of your vaults on Drive and use
+  them on every machine you work from.
 - **Logs and statistics**: who connected where and when, plus security events.
 
 ## Requirements
@@ -51,6 +53,7 @@ SVM gives them one encrypted home:
 | OpenSSL | 1.1.1+ (PBKDF2 support) | encryption |
 | ssh | any | connecting |
 | sshpass | any (optional) | logging in automatically; without it you type the password yourself |
+| rclone | 1.64+ (optional) | syncing vaults with Google Drive |
 | git | any (optional) | `svm-update` |
 
 Tested on Linux and WSL. macOS is not supported yet: SVM relies on GNU tools
@@ -130,9 +133,10 @@ Servers
 
 Vaults & tools
   v  Vault management       7  Search all vaults
-  8  Logs                   9  Verify integrity
-  s  Statistics             h  Health check
-  ?  Configuration          c  Clear screen
+  y  Sync (Google Drive)    8  Logs
+  s  Statistics             9  Verify integrity
+  h  Health check           ?  Configuration
+  c  Clear screen
 
   q  Quit
 ```
@@ -151,9 +155,68 @@ password unencrypted).
 svm                        # interactive menu
 svm web01                  # search all vaults for "web01" and connect
 svm --vault prod web01     # search only the "prod" vault (short: -v)
+svm --sync                 # sync all vaults with Google Drive
+svm --sync prod            # sync only the "prod" vault
+svm --sync-status          # what differs between this machine and Drive
 svm --version              # version, installed commit and data directory
 svm --cleanup              # wipe temporary files left by an interrupted session
 ```
+
+### Syncing with Google Drive
+
+Sync keeps a copy of your vaults on Google Drive, so the laptop, the desktop
+and the jump host all see the same servers. It needs
+[rclone](https://rclone.org/install/), which does the talking to Google.
+
+**Setting up** (once per machine): press `y`, then `1`.
+
+1. Choose a folder name on Drive (default `svm`).
+2. Optionally enter your own Google client ID and secret. Without one, rclone
+   uses its built-in client ID, which every rclone user shares; Google often
+   rate-limits it (`rateLimitExceeded`). Creating your own is free and takes a
+   few minutes: see [rclone's guide](https://rclone.org/drive/#making-your-own-client-id).
+   It is stored in the encrypted rclone settings.
+3. Sign in to Google in the browser that opens and allow access. On a machine
+   without a browser (a server you reach over SSH), SVM shows an
+   `rclone authorize ...` command to run on any computer that has one; paste
+   the result back.
+4. Choose what to sync: all vaults (new ones included), or only the vaults you
+   name.
+
+rclone gets access only to the files it creates, not to the rest of your
+Drive. You can revoke it any time at <https://myaccount.google.com/permissions>.
+
+**Syncing**: press `y`, then `1` (all vaults) or `2` (the current vault), or
+run `svm --sync` from the command line, a cron job or a systemd timer. It
+exits with status 1 if something failed or a conflict is left.
+
+Any questions (conflicts, vaults deleted on Drive) come first. Then each
+vault gets a result line, and while SVM waits for Google a spinner shows the
+seconds so far, a counter (`[2/5]`) and an estimate of the time left, learned
+from earlier syncs. If Google slows requests down, the spinner says so. A
+sync with nothing to do needs a single request to Drive.
+
+```
+==> Sync with Google Drive
+     alpha    up to date
+     beta     uploading [1/2] / 2s, about 3s left
+```
+
+For each vault, SVM compares this machine, Drive and the last sync:
+
+| What changed | What happens |
+|--------------|--------------|
+| only this machine | uploaded |
+| only Drive | downloaded, after checking it opens with your master passphrase; the previous file is kept as `.vault.enc.before-sync` |
+| both | a conflict: from the menu you choose this copy, the Drive copy, or both (the Drive copy becomes a new vault named `<vault>-drive-<date>`). `svm --sync` skips it and reports it |
+| a vault deleted or renamed here | removed from Drive at the next sync, unless it was changed there meanwhile |
+| a vault deleted on Drive | from the menu you choose: upload it again, keep it only here (no longer synced), or delete it here too (an encrypted backup is kept in the data directory). `svm --sync` keeps it here and stops syncing it |
+
+**One master passphrase everywhere.** Every vault is encrypted with your
+master passphrase, so all machines must use the same one. If you connect a
+machine whose passphrase differs from the vaults on Drive, SVM asks for the
+Drive passphrase and offers to switch this machine to it (its vaults are
+re-encrypted). Backups and exports made before keep the old passphrase.
 
 ### When things go wrong
 
@@ -170,6 +233,7 @@ time SVM starts, or right away with `svm --cleanup`.
 |----------|-------------|---------|
 | `SVM_HOME` | Data directory (vaults, logs, settings) | `~/.svm` |
 | `SVM_CONFIG_DIR` | Older name for `SVM_HOME`, still accepted | not set |
+| `SVM_RCLONE` | rclone program used for sync | found on `PATH`, `~/.local/bin`, `~/bin` |
 | `NO_COLOR`, `SVM_NO_COLOR` | Turn off colors (they are also off when output is piped) | not set |
 
 `SVM_HOME` can be set for one run (`SVM_HOME=/mnt/usb/svm svm`) or in your
@@ -185,9 +249,15 @@ shell profile. If you installed with `--data-dir`, the commands already set it.
 │   │   ├── .svm.conf                # vault settings
 │   │   ├── .connection.log          # connection history
 │   │   ├── .stats                   # session statistics
+│   │   ├── .vault.enc.before-sync   # previous copy, kept when sync downloads a newer one
 │   │   └── vault_backup_<date>.enc  # automatic copy made before a modify or remove
 │   └── production/
 ├── logs/.security.log               # security events
+├── sync/                            # Google Drive sync, only once set up
+│   ├── sync.conf                    #   folder and which vaults to sync
+│   ├── rclone.conf                  #   Google login (encrypted by rclone)
+│   ├── rclone.key.enc               #   key of rclone.conf, encrypted with the master passphrase
+│   └── state, pending, master, timing  #   last sync: checksums, the checked passphrase verifier, step durations
 ├── exported-vaults/                 # default export location
 ├── <vault>_backup_<date>.enc        # encrypted copy of a deleted vault
 ├── .master_check                    # master passphrase verifier (PBKDF2)
@@ -242,17 +312,14 @@ What SVM does:
   usually RAM), wiped before an SSH session starts and on every exit.
 - **Safe writes**: saving a vault is atomic, so a failed save never damages
   the existing vault, and a backup is made before servers are modified or removed.
+- **Sync**: only encrypted vault files and the passphrase verifier go to
+  Google Drive. Google sees vault names and file sizes, never your servers.
+  The Google login is stored encrypted, with a random key that is itself
+  protected by your master passphrase (PBKDF2), and a file from Drive is
+  only used after it opens with your master passphrase.
 - **Hardening**: core dumps are disabled, shell history is off, files are
   created private (`umask 077`), and security events are logged without secrets.
 
-What it does not do:
-
-- It cannot protect you from someone who already controls your user account
-  (they could read your terminal or wait for you to type the passphrase).
-- `shred` cannot guarantee erasure on SSDs or copy-on-write filesystems;
-  full-disk encryption covers that gap.
-- A plain text export is exactly that. Treat it like the sticky note you
-  were trying to get rid of.
 
 Found a security problem? Please report it privately to the maintainer
 rather than in a public issue.
@@ -272,6 +339,7 @@ ssh-vault-manager/
 │   ├── vault.sh        # creating, selecting and managing vaults
 │   ├── server.sh       # adding, editing, searching and connecting to servers
 │   ├── menu.sh         # menus, import and export
+│   ├── sync.sh         # Google Drive sync through rclone
 │   └── utils.sh        # shared helpers, statistics, exit cleanup
 ├── scripts/
 │   └── release.sh      # bump the version, date the changelog, commit and tag
@@ -299,5 +367,3 @@ secret on a command line.
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-<p align="center">Made with ❤️ for everyone who has ever typed a password into the wrong terminal.</p>

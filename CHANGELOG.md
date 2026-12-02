@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code comments reviewed: shorter, accurate, and no longer claim things the code does not do (e.g. "DOD-style memory overwriting").
 
 ### Added
+- Google Drive sync through rclone (main menu `y`, `svm --sync [vault]`, `svm --sync-status`). Syncs all vaults or only chosen ones; only encrypted vault files and the passphrase verifier are uploaded. Changes on one side are copied to the other; a vault changed on both sides is a conflict that can be resolved by keeping either copy or both. A vault deleted on Drive can be uploaded again, kept only here, or deleted here too (with a backup). Progress is shown while syncing: a result line per vault, and on a terminal a spinner with elapsed time, an `[i/N]` counter, an estimate of the time left (learned from earlier syncs) and a notice when Google rate-limits. A sync with nothing to do makes one request to Drive. Downloads must open with the master passphrase before they replace a vault. The Google login is stored encrypted, with a key protected by the master passphrase, and rclone only gets access to the files it creates. A machine with a different master passphrase can switch to the one used on Drive.
+- `install.sh` reports whether rclone (optional, for sync) is installed.
 - `svm --cleanup` wipes temporary files left by sessions that could not clean up (e.g. `kill -9`), without asking for the passphrase.
 - Custom data directory: `SVM_HOME` (default `~/.svm`; the previously documented but unused `SVM_CONFIG_DIR` is accepted too) and `install.sh --data-dir DIR`. The installed `svm`, `svm-update` and `svm-uninstall` wrappers remember it.
 - `svm --version` (`-V`) shows the version with the installed commit and date.
@@ -47,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed `lib/config_validator.sh` (unused; it `source`d config files and its integrity check accepted any file) and unused helpers `cache_command` (`eval`), `create_secure_temp` and `secure_file_operation` (`/tmp`).
 
 ### Fixed
+- Renaming a vault reported "renamed from '<new>' to '<new>'".
 - `svm-update` compares the installed and latest version/commit: it reports "Already up to date", refuses an accidental downgrade (unless `--force`), and shows `old -> new` after updating. Previously it always reinstalled and `--force` did nothing.
 - `install.sh` works from any current directory (it copied files from the current directory) and no longer copies the `.git` folder into the installation.
 - `VERSION` is the only version file (`version.txt` removed) and holds a plain `X.Y.Z`; the fallback when it is missing is `unknown` everywhere (one place used a hard-coded `2.0.0`).

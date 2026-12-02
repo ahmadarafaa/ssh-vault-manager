@@ -478,7 +478,8 @@ delete_vault() {
     sed -i "/^$vault_to_delete|/d" "$base_vault_dir/.vault_registry" 2>/dev/null
     
     rm -rf "$vault_to_delete_path"
-    
+    sync_forget_vault "$vault_to_delete"
+
     # Deleted the active vault: none is selected now
     if [[ "$vault_to_delete" == "$current_vault_name" ]]; then
         rm -f "$base_vault_dir/.current_vault"
@@ -540,17 +541,19 @@ rename_vault() {
         return 1
     fi
     
+    local old_vault_name="$current_vault_name"
     mv "$vault" "$new_vault_path"
-    
-    sed -i "s/^$current_vault_name|/$new_vault_name|/" "$base_vault_dir/.vault_registry" 2>/dev/null
-    
+
+    sed -i "s/^$old_vault_name|/$new_vault_name|/" "$base_vault_dir/.vault_registry" 2>/dev/null
+
     current_vault_name="$new_vault_name"
     vault="$new_vault_path"
     echo "$new_vault_name" > "$base_vault_dir/.current_vault"
     init_file_paths
-    
-    ui_ok "Vault renamed from '$current_vault_name' to '$new_vault_name' successfully."
-    log_event "VAULT_RENAMED" "Vault renamed: $current_vault_name -> $new_vault_name"
+
+    ui_ok "Vault renamed from '$old_vault_name' to '$new_vault_name' successfully."
+    log_event "VAULT_RENAMED" "Vault renamed: $old_vault_name -> $new_vault_name"
+    sync_forget_vault "$old_vault_name" "$new_vault_name"
     
     return 0
 }

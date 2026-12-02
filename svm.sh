@@ -10,15 +10,18 @@
 #   svm                        interactive menu
 #   svm <term>                 search all vaults (name, IP, user) and connect
 #   svm --vault <name> <term>  search one vault (short: -v)
+#   svm --sync [vault]         sync all vaults (or one) with Google Drive
+#   svm --sync-status          what differs between here and Google Drive
 #   svm --version              version and build details (no passphrase)
 #   svm --cleanup              wipe temp files of interrupted sessions
 #
 # Environment:
 #   SVM_HOME                   data directory (default ~/.svm; SVM_CONFIG_DIR
 #                              is the older name)
+#   SVM_RCLONE                 rclone binary for sync (default: found on PATH)
 #   NO_COLOR, SVM_NO_COLOR     turn off colors
 #
-# Requires bash 4+, OpenSSL 1.1.1+ and ssh; sshpass is optional.
+# Requires bash 4+, OpenSSL 1.1.1+ and ssh; sshpass and rclone are optional.
 # The security design is described in README.md (Security section).
 # ============================================================================
 
@@ -55,6 +58,7 @@ source "$LIB_DIR/encryption.sh"
 source "$LIB_DIR/vault.sh"
 source "$LIB_DIR/server.sh"
 source "$LIB_DIR/menu.sh"
+source "$LIB_DIR/sync.sh"     # finds rclone now, before the PATH is reset
 
 # ============================================================================
 # MAIN EXECUTION
@@ -98,10 +102,24 @@ main() {
     server_name=""
     vault_search_mode=false
     vault_arg=""
+    sync_mode=""
+    sync_vault=""
 
-    # [--vault NAME] TERM
+    # [--vault NAME] TERM | --sync [VAULT] | --sync-status
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --sync)
+                sync_mode=run
+                if [[ -n "${2:-}" && "$2" != -* ]]; then
+                    sync_vault="$2"
+                    shift
+                fi
+                shift
+                ;;
+            --sync-status)
+                sync_mode=status
+                shift
+                ;;
             --vault|-v)
                 vault_search_mode=true
                 if [[ -n "$2" && "$2" != -* ]]; then
@@ -120,6 +138,17 @@ main() {
     done
 
     init_vault_system
+
+    # svm --sync / --sync-status: exit status 1 if anything failed or a
+    # conflict is left (useful from cron or a systemd timer)
+    if [[ -n "$sync_mode" ]]; then
+        if [[ "$sync_mode" == run ]]; then
+            sync_run "$sync_vault" || SVM_EXIT_CODE=1
+        else
+            sync_status || SVM_EXIT_CODE=1
+        fi
+        cleanup
+    fi
 
     if [[ -z "$vault" ]]; then
         # Reopen the vault selected last time

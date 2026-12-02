@@ -171,9 +171,11 @@ cleanup() {
     set +e
     trap '' INT TERM HUP QUIT
     if [[ "$CLEANED_UP" == "true" ]]; then
-        exit 0
+        exit "${SVM_EXIT_CODE:-0}"
     fi
     CLEANED_UP=true
+    # A sync progress spinner must not draw over the exit
+    [[ -n "${SYNC_SPIN_PID:-}" ]] && kill "$SYNC_SPIN_PID" 2>/dev/null
 
     # 1. Decrypted files on disk
     if [[ -n "${tmp_servers_file:-}" && -f "$tmp_servers_file" ]]; then
@@ -184,7 +186,7 @@ cleanup() {
 
     # 2. Secrets in memory
     local var
-    for var in "passphrase" "master_passphrase" "password" "input_pass" "export_pass1" "export_pass2" "import_pass"; do
+    for var in "passphrase" "master_passphrase" "password" "input_pass" "export_pass1" "export_pass2" "import_pass" "SYNC_KEY"; do
         safe_memory_wipe "$var" >/dev/null 2>&1
     done
     if [[ ${#sensitive_vars[@]} -gt 0 ]]; then
@@ -202,7 +204,7 @@ cleanup() {
         echo
         printf '%sSession closed, temporary files wiped.%s\n' "$DIM" "$NC"
     } 2>/dev/null
-    exit 0
+    exit "${SVM_EXIT_CODE:-0}"   # set by svm --sync on failure
 }
 
 # svm --version: the version plus where this copy came from.

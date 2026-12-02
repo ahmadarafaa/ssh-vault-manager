@@ -67,11 +67,12 @@ _svm_write_master_check() {
 }
 
 # Return 0 if the passphrase decrypts the verifier file.
+# Usage: _svm_check_master_passphrase <passphrase> [file, default .master_check]
 _svm_check_master_passphrase() {
-    local pass="$1"
+    local pass="$1" file="${2:-$master_check_file}"
     local out
     out=$(_svm_openssl_enc "$pass" -d "-$SVM_CHECK_CIPHER" -pbkdf2 -iter "$SVM_CHECK_ITER" \
-        -md "$SVM_CHECK_DIGEST" -in "$master_check_file" 2>/dev/null) || return 1
+        -md "$SVM_CHECK_DIGEST" -in "$file" 2>/dev/null) || return 1
     [[ "$out" == "$SVM_CHECK_PLAINTEXT" ]]
 }
 

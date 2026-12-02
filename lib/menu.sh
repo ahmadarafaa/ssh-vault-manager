@@ -49,9 +49,10 @@ print_main_menu() {
     echo
     ui_heading "Vaults & tools"
     ui_menu_row v "Vault management"   7 "Search all vaults"
-    ui_menu_row 8 "Logs"               9 "Verify integrity"
-    ui_menu_row s "Statistics"         h "Health check"
-    ui_menu_row "?" "Configuration"    c "Clear screen"
+    ui_menu_row y "Sync (Google Drive)" 8 "Logs"
+    ui_menu_row s "Statistics"         9 "Verify integrity"
+    ui_menu_row h "Health check"       "?" "Configuration"
+    ui_menu_row c "Clear screen"
     echo
     ui_menu_row q "Quit"
 }
@@ -108,6 +109,7 @@ show_menu() {
         read -r -p "$(get_beautiful_prompt)" choice
         case $choice in
             [vV]) show_vault_menu ;;
+            [yY]) show_sync_menu ;;
             1) _require_vault && { prompt_passphrase && check_file && connect || continue_or_exit; } ;;
             2) if [[ -z "$current_vault_name" ]]; then
                    if auto_create_default_vault; then
