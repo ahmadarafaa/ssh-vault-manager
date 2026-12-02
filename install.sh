@@ -5,6 +5,8 @@
 # Installs SVM for the current user. No root access is needed.
 #
 # Usage: sh install.sh [options]
+#    or: curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh
+#        (options after: | sh -s -- [options])
 #
 #   --install-dir DIR   where the program files go
 #                       (default: ~/.local/share/opt/ssh-vault-manager)
@@ -19,7 +21,9 @@
 # What it does:
 #   1. Checks the requirements (bash 4+, openssl with PBKDF2; sshpass, rclone
 #      and git are optional)
-#   2. Copies the program to the install directory
+#   2. Copies the program to the install directory: the files next to this
+#      script, or, when there are none (run through curl), the latest release
+#      downloaded from GitHub
 #   3. Prepares the data directory: keeps existing data, restores a backup,
 #      or creates an empty "default" vault
 #   4. Creates the svm, svm-update and svm-uninstall commands, which remember
@@ -27,7 +31,24 @@
 # ============================================================================
 set -eu
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO="ahmadarafaa/ssh-vault-manager"
+
+# The program files next to this script. Piped into sh, $0 is the shell, not
+# this file: SCRIPT_DIR stays empty and the latest release is downloaded.
+SCRIPT_DIR=""
+if [ -f "$0" ] && [ -f "$(dirname "$0")/svm.sh" ]; then
+    SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+fi
+
+# Temporary folders, removed on exit
+DOWNLOAD_DIR=""
+STAGE=""
+remove_temp() {
+    [ -z "$DOWNLOAD_DIR" ] || rm -rf "$DOWNLOAD_DIR"
+    [ -z "$STAGE" ] || rm -rf "$STAGE"
+}
+trap remove_temp EXIT
+trap 'exit 1' INT TERM HUP
 
 : "${XDG_DATA_HOME:=$HOME/.local/share}"
 : "${XDG_BIN_HOME:=$HOME/.local/bin}"
@@ -52,7 +73,11 @@ kv()      { printf '  %-10s %s\n' "$1" "$2"; }
 die()     { err "$*"; exit 1; }
 
 usage() {
-    sed -n '7,17p' "$0" | sed 's/^# \{0,1\}//'
+    if [ -n "$SCRIPT_DIR" ]; then
+        sed -n '7,19p' "$0" | sed 's/^# \{0,1\}//'
+    else
+        echo "Options: https://github.com/$REPO#installation"
+    fi
     exit "${1:-0}"
 }
 
@@ -115,6 +140,44 @@ case "$INSTALL_DIR" in /|"$HOME") die "Refusing to install into $INSTALL_DIR." ;
 case "$DATA_DIR/" in
     "$INSTALL_DIR/"*) die "The data directory cannot be inside the install directory (updates replace it)." ;;
 esac
+
+# ------------------------------------------------------------- download ---
+# Print a URL's content (curl, else wget)
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1"
+    else
+        wget -qO- "$1"
+    fi
+}
+
+# Download and unpack the latest release into DOWNLOAD_DIR/src. GitHub's
+# archives record their commit in the tar header ("comment=<id>").
+DOWNLOAD_COMMIT=""
+download_release() {
+    section "Downloading the latest release"
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
+        die "curl or wget is needed to download SVM"
+    command -v tar >/dev/null 2>&1 || die "tar is needed to unpack the download"
+    tag=$(fetch "https://api.github.com/repos/$REPO/releases/latest" |
+        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || tag=""
+    case "$tag" in
+        ''|*[!0-9.v]*) die "Could not find the latest release on GitHub (https://github.com/$REPO/releases)" ;;
+    esac
+    DOWNLOAD_DIR=$(mktemp -d)
+    fetch "https://github.com/$REPO/archive/refs/tags/$tag.tar.gz" > "$DOWNLOAD_DIR/svm.tar.gz" ||
+        die "Download of $tag failed"
+    mkdir "$DOWNLOAD_DIR/src"
+    tar -xzf "$DOWNLOAD_DIR/svm.tar.gz" -C "$DOWNLOAD_DIR/src" --strip-components=1 ||
+        die "Could not unpack the download"
+    [ -f "$DOWNLOAD_DIR/src/svm.sh" ] || die "The download does not contain SVM"
+    DOWNLOAD_COMMIT=$(gzip -dc "$DOWNLOAD_DIR/svm.tar.gz" | head -c 1024 | tr -d '\0' |
+        sed -n 's/.*comment=\([0-9a-f]\{7\}\)[0-9a-f]\{33\}.*/\1/p') || DOWNLOAD_COMMIT=""
+    SCRIPT_DIR="$DOWNLOAD_DIR/src"
+    ok "Downloaded $tag"
+}
+
+[ -n "$SCRIPT_DIR" ] || download_release
 
 VERSION=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)
 VERSION=${VERSION#v}
@@ -184,29 +247,34 @@ fi
 # Copy to a staging folder first, so a failed copy leaves the old version intact
 mkdir -p "$(dirname "$INSTALL_DIR")"
 STAGE=$(mktemp -d "$(dirname "$INSTALL_DIR")/.svm-install.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
 cp -R "$SCRIPT_DIR"/. "$STAGE"/
 rm -rf "${STAGE:?}/.git"
 
-BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT=unknown
 BUILD_MODIFIED=no
-if [ "$BUILD_COMMIT" != unknown ] && [ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]; then
-    BUILD_MODIFIED=yes
+if [ -n "$DOWNLOAD_DIR" ]; then
+    BUILD_COMMIT=${DOWNLOAD_COMMIT:-unknown}
+    BUILD_SOURCE="https://github.com/$REPO"
+else
+    BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT=unknown
+    BUILD_SOURCE=$SCRIPT_DIR
+    if [ "$BUILD_COMMIT" != unknown ] && [ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]; then
+        BUILD_MODIFIED=yes
+    fi
 fi
 {
     echo "version=$VERSION"
     echo "commit=$BUILD_COMMIT"
     echo "modified=$BUILD_MODIFIED"
     echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "source=$SCRIPT_DIR"
+    echo "source=$BUILD_SOURCE"
 } > "$STAGE/BUILD_INFO"
 
 UPGRADE=false
 [ -f "$INSTALL_DIR/svm.sh" ] && UPGRADE=true
 rm -rf "$INSTALL_DIR"
 mv "$STAGE" "$INSTALL_DIR"
+STAGE=""
 chmod 755 "$INSTALL_DIR"
-trap - EXIT
 
 build="commit $BUILD_COMMIT"
 [ "$BUILD_MODIFIED" = no ] || build="$build, with local changes"

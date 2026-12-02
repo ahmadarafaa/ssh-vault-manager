@@ -61,6 +61,23 @@ such as `stat -c`. Patches are welcome.
 
 ## Installation
 
+One command, which downloads and installs the latest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh
+```
+
+Piping a script from the internet into your shell is a matter of trust. If
+you would rather read it first (we would), it is
+[install.sh](install.sh), about 400 lines of plain shell. `wget -qO-` works
+instead of `curl -fsSL`. Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh -s -- --data-dir /secure/disk/svm
+```
+
+Or from a clone:
+
 ```sh
 git clone https://github.com/ahmadarafaa/ssh-vault-manager.git
 cd ssh-vault-manager
@@ -70,7 +87,8 @@ sh install.sh
 The installer:
 
 1. checks the requirements above;
-2. copies the program to `~/.local/share/opt/ssh-vault-manager`;
+2. copies the program to `~/.local/share/opt/ssh-vault-manager` (when run
+   through curl, it first downloads the latest release from GitHub);
 3. prepares the data directory `~/.svm`: it keeps existing vaults, offers to
    restore a backup from a previous uninstall, or creates an empty vault
    named `default`;
