@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [3.0.0] - 2026-12-02
 ### Changed
 - New terminal style in the manner of standard Linux CLI tools. All output goes through a new `lib/ui.sh` module:
   - `==>` section headers and `ok` / `warn` / `err` / `hint` status words; errors are written to stderr.
