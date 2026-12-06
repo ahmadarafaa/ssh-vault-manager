@@ -1,0 +1,186 @@
+# Using SSH Vault Manager
+
+This guide covers everything after installation. For installing and a first
+run, see the [README](../README.md).
+
+- [The main menu](#the-main-menu)
+- [From the command line](#from-the-command-line)
+- [Syncing with Google Drive](#syncing-with-google-drive)
+- [When things go wrong](#when-things-go-wrong)
+- [Configuration](#configuration)
+- [What lives in the data directory](#what-lives-in-the-data-directory)
+- [Updating](#updating)
+- [Uninstalling](#uninstalling)
+
+## The main menu
+
+```
+Servers
+  1  Connect                4  Modify
+  2  Add                    5  List
+  3  Remove                 6  Search this vault
+
+Vaults & tools
+  v  Vault management       7  Search all vaults
+  y  Sync (Google Drive)    8  Logs
+  s  Statistics             9  Verify integrity
+  h  Health check           ?  Configuration
+  c  Clear screen
+
+  q  Quit
+```
+
+Wherever SVM asks for a server, you can type its number or its name.
+
+**Vault management** (`v`) creates, lists, selects, renames and deletes
+vaults, shows vault information, and imports or exports them. Exports are
+either an encrypted file with a new passphrase (for moving to another
+machine) or plain text (which you must confirm, because it contains every
+password unencrypted).
+
+## From the command line
+
+```sh
+svm                        # interactive menu
+svm web01                  # search all vaults for "web01" and connect
+svm --vault prod web01     # search only the "prod" vault (short: -v)
+svm --sync                 # sync all vaults with Google Drive
+svm --sync prod            # sync only the "prod" vault
+svm --sync-status          # what differs between this machine and Drive
+svm --version              # version, installed commit and data directory
+svm --cleanup              # wipe temporary files left by an interrupted session
+```
+
+## Syncing with Google Drive
+
+Sync keeps a copy of your vaults on Google Drive, so the laptop, the desktop
+and the jump host all see the same servers. It needs
+[rclone](https://rclone.org/install/), which does the talking to Google.
+
+**Setting up** (once per machine): press `y`, then `1`.
+
+1. Choose a folder name on Drive (default `svm`).
+2. Optionally enter your own Google client ID and secret. Without one, rclone
+   uses its built-in client ID, which every rclone user shares; Google often
+   rate-limits it (`rateLimitExceeded`). Creating your own is free and takes a
+   few minutes: see [rclone's guide](https://rclone.org/drive/#making-your-own-client-id).
+   It is stored in the encrypted rclone settings.
+3. Sign in to Google in the browser that opens and allow access. On a machine
+   without a browser (a server you reach over SSH), SVM shows an
+   `rclone authorize ...` command to run on any computer that has one; paste
+   the result back.
+4. Choose what to sync: all vaults (new ones included), or only the vaults you
+   name.
+
+rclone gets access only to the files it creates, not to the rest of your
+Drive. You can revoke it any time at <https://myaccount.google.com/permissions>.
+
+**Syncing**: press `y`, then `1` (all vaults) or `2` (the current vault), or
+run `svm --sync` from the command line, a cron job or a systemd timer. It
+exits with status 1 if something failed or a conflict is left.
+
+Any questions (conflicts, vaults deleted on Drive) come first. Then each
+vault gets a result line, and while SVM waits for Google a spinner shows the
+seconds so far, a counter (`[2/5]`) and an estimate of the time left, learned
+from earlier syncs. If Google slows requests down, the spinner says so. A
+sync with nothing to do needs a single request to Drive.
+
+```
+==> Sync with Google Drive
+     alpha    up to date
+     beta     uploading [1/2] / 2s, about 3s left
+```
+
+For each vault, SVM compares this machine, Drive and the last sync:
+
+| What changed | What happens |
+|--------------|--------------|
+| only this machine | uploaded |
+| only Drive | downloaded, after checking it opens with your master passphrase; the previous file is kept as `.vault.enc.before-sync` |
+| both | a conflict: from the menu you choose this copy, the Drive copy, or both (the Drive copy becomes a new vault named `<vault>-drive-<date>`). `svm --sync` skips it and reports it |
+| a vault deleted or renamed here | removed from Drive at the next sync, unless it was changed there meanwhile |
+| a vault deleted on Drive | from the menu you choose: upload it again, keep it only here (no longer synced), or delete it here too (an encrypted backup is kept in the data directory). `svm --sync` keeps it here and stops syncing it |
+
+**One master passphrase everywhere.** Every vault is encrypted with your
+master passphrase, so all machines must use the same one. If you connect a
+machine whose passphrase differs from the vaults on Drive, SVM asks for the
+Drive passphrase and offers to switch this machine to it (its vaults are
+re-encrypted). Backups and exports made before keep the old passphrase.
+
+## When things go wrong
+
+Decrypted data is wiped automatically when SVM exits, including on Ctrl+C,
+`kill`, a closed terminal or a dropped connection. If a session could not
+clean up (`kill -9`, a crash, a power cut), the leftovers are wiped the next
+time SVM starts, or right away with `svm --cleanup`.
+
+## Configuration
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `SVM_HOME` | Data directory (vaults, logs, settings) | `~/.svm` |
+| `SVM_CONFIG_DIR` | Older name for `SVM_HOME`, still accepted | not set |
+| `SVM_RCLONE` | rclone program used for sync | found on `PATH`, `~/.local/bin`, `~/bin` |
+| `NO_COLOR`, `SVM_NO_COLOR` | Turn off colors (they are also off when output is piped) | not set |
+
+`SVM_HOME` can be set for one run (`SVM_HOME=/mnt/usb/svm svm`) or in your
+shell profile. If you installed with `--data-dir`, the commands already set it.
+
+## What lives in the data directory
+
+```
+~/.svm/                              # or $SVM_HOME
+├── vaults/
+│   ├── default/
+│   │   ├── .vault.enc               # the servers, encrypted
+│   │   ├── .svm.conf                # vault settings
+│   │   ├── .connection.log          # connection history
+│   │   ├── .stats                   # session statistics
+│   │   ├── .vault.enc.before-sync   # previous copy, kept when sync downloads a newer one
+│   │   └── vault_backup_<date>.enc  # automatic copy made before a modify or remove
+│   └── production/
+├── logs/.security.log               # security events
+├── sync/                            # Google Drive sync, only once set up
+│   ├── sync.conf                    #   folder and which vaults to sync
+│   ├── rclone.conf                  #   Google login (encrypted by rclone)
+│   ├── rclone.key.enc               #   key of rclone.conf, encrypted with the master passphrase
+│   └── state, pending, master, timing  #   last sync: checksums, the checked passphrase verifier, step durations
+├── exported-vaults/                 # default export location
+├── <vault>_backup_<date>.enc        # encrypted copy of a deleted vault
+├── .master_check                    # master passphrase verifier (PBKDF2)
+├── .vault_registry                  # list of vaults
+├── .current_vault                   # the vault selected last
+├── .login_attempts                  # failed logins, for the lockout
+└── tmp/                             # session files, only if $XDG_RUNTIME_DIR is unavailable
+```
+
+Everything is readable by your user only (folders `700`, files `600`).
+
+## Updating
+
+```sh
+svm --version
+# SSH Vault Manager v3.0.0 (commit 789d1d3, installed 2026-12-02)
+# data: ~/.svm
+
+svm-update            # "Already up to date", or e.g. "Updated: 3.0.0 -> 3.1.0"
+svm-update --dry-run  # show what would change
+svm-update --force    # reinstall even if up to date
+```
+
+Updates replace the program only; vaults and settings are not touched. The
+previous version is kept in `~/svm-backup-before-update-<date>`, just in case.
+
+## Uninstalling
+
+```sh
+svm-uninstall                 # asks what to do with your vaults (default: keep them)
+svm-uninstall --backup        # copy vaults to ~/svm-backup-<date>, then delete them
+svm-uninstall --delete-data   # delete vaults too, for good
+svm-uninstall --yes           # no questions; vaults are kept
+```
+
+Before removing anything, the uninstaller shows what it will do and asks
+for your master passphrase. Deleted files are overwritten with `shred` when
+it is available. Breaking up is hard; losing your vaults by accident
+shouldn't be.

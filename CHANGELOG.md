@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Install with one command: `curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh` (or `wget -qO-`). Run that way, `install.sh` downloads the latest release from GitHub and records its commit; run from a clone it installs the files next to it, as before.
 
+### Changed
+- Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.
+
 ## [3.0.0] - 2026-12-02
 ### Changed
 - New terminal style in the manner of standard Linux CLI tools. All output goes through a new `lib/ui.sh` module:
