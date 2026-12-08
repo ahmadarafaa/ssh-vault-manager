@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- `tests/run.sh`: integration tests that drive svm against a temporary home and a throwaway OpenSSH server in Docker (127.0.0.1:2222, password login): vaults, servers, connections, tampered and old-format vaults, addresses, log rotation and signed updates.
+- `SVM_SSH_CONFIG`: an ssh config file for svm's connections (`ssh -F`), used instead of `~/.ssh/config`.
 - Install with one command: `curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh` (or `wget -qO-`). Run that way, `install.sh` downloads the latest release from GitHub and records its commit; run from a clone it installs the files next to it, as before.
 
 ### Security

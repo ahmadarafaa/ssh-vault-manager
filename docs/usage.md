@@ -133,6 +133,7 @@ time SVM starts, or right away with `svm --cleanup`.
 | `SVM_HOME` | Data directory (vaults, logs, settings) | `~/.svm` |
 | `SVM_CONFIG_DIR` | Older name for `SVM_HOME`, still accepted | not set |
 | `SVM_RCLONE` | rclone program used for sync | found on `PATH`, `~/.local/bin`, `~/bin` |
+| `SVM_SSH_CONFIG` | ssh config file for connections (`ssh -F`), used instead of `~/.ssh/config` | not set |
 | `NO_COLOR`, `SVM_NO_COLOR` | Turn off colors (they are also off when output is piped) | not set |
 
 **Logs.** Both logs record server names only, never addresses or usernames.

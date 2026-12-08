@@ -163,26 +163,31 @@ svm_rotate_log() {
         chmod 600 "$file" 2>/dev/null
         return 0
     fi
-    chmod 600 "$tmp" && mv -f -- "$tmp" "$file" || { rm -f -- "$tmp"; return 1; }
+    if ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$file"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
-# Read a numeric LOG_* setting from a vault's .svm.conf (empty if unset)
+# Read a numeric LOG_* setting from a vault's .svm.conf (empty if unset).
+# The last line wins, as in load_config.
 _svm_conf_value() {  # <conf file> <key>
-    local key value
+    local key value found=""
     [[ -f "$1" ]] || return 0
     while IFS='=' read -r key value; do
         if [[ "$key" == "$2" ]]; then
             value="${value//[\"\' ]/}"
-            [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
-            return 0
+            found=""
+            [[ "$value" =~ ^[0-9]+$ ]] && found="$value"
         fi
     done < "$1"
-    return 0
+    printf '%s' "$found"
 }
 
 # Rotate the security log (default limits from config.sh) and every vault's
 # connection log (limits from that vault's .svm.conf, else the defaults).
 # Run once at startup.
+# shellcheck disable=SC2154  # vaults_dir and base_vault_dir come from config.sh
 svm_rotate_logs() {
     local dir conf
     svm_rotate_log "$base_vault_dir/logs/.security.log" \
@@ -261,7 +266,7 @@ cleanup() {
         sanitize_memory_on_exit "${sensitive_vars[@]}" >/dev/null 2>&1
     fi
     unset VAULT_CACHE SVM_MAC_KEYS SVM_KEY
-    declare -gA VAULT_CACHE=() SVM_MAC_KEYS=()
+    declare -gA VAULT_CACHE=()
     unset RATE_LIMITS
     declare -gA RATE_LIMITS=()
 

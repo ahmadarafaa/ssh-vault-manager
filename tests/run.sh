@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# Many checks run small scripts with bash -c '...' "$args": the single
+# quotes are deliberate, the inner shell expands them.
+# shellcheck disable=SC2016
+# ============================================================================
+# SVM integration tests
+# ============================================================================
+# Drives svm.sh as a user would (answers piped to its prompts) against a
+# temporary HOME/SVM_HOME and a throwaway OpenSSH server on 127.0.0.1:2222
+# with password login (Docker container built from tests/sshd/Dockerfile).
+# Your own vaults, ~/.ssh and git config are never touched: ssh gets its own
+# config through SVM_SSH_CONFIG, and all files live in a temp directory that
+# is removed at the end.
+#
+# Usage: tests/run.sh
+#   SVM_TEST_SSHD_BASE=image   base image for the sshd container
+#                              (default debian:bookworm-slim)
+#   SVM_TEST_PORT=2222         local port of the sshd container
+#
+# Requires: bash 4+, openssl, sshpass, git, ssh-keygen, docker.
+# ============================================================================
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORT="${SVM_TEST_PORT:-2222}"
+SSH_USER="svmtest"
+SSH_PASS='p|a$s w\rd x'          # "|", "$", spaces and a backslash
+MASTER='correct horse battery'
+IMAGE="svm-test-sshd"
+CONTAINER=""
+WORK=$(mktemp -d)
+T_HOME="$WORK/home"
+T_SVM="$T_HOME/.svm"
+N_PASS=0
+N_FAIL=0
+OUT=""
+RC=0
+
+cleanup() {
+    [[ -n "$CONTAINER" ]] && docker rm -f "$CONTAINER" >/dev/null 2>&1
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+die()  { printf 'tests: %s\n' "$*" >&2; exit 2; }
+section() { printf '\n== %s\n' "$*"; }
+pass() { N_PASS=$((N_PASS + 1)); printf '  ok    %s\n' "$1"; }
+fail() {
+    N_FAIL=$((N_FAIL + 1))
+    printf '  FAIL  %s\n' "$1"
+    [[ -n "${2:-}" ]] && printf '%s\n' "$2" | tail -n 25 | sed 's/^/        | /'
+    return 0
+}
+# check <description> <command...>: pass if the command succeeds (shows the
+# last svm output on failure)
+check() {
+    local desc="$1"
+    shift
+    if "$@"; then pass "$desc"; else fail "$desc" "$OUT"; fi
+}
+has()     { grep -qF -- "$1" <<< "$OUT"; }
+not()     { ! "$@"; }
+has_not() { ! grep -qF -- "$1" <<< "$OUT"; }
+count()   { grep -cF -- "$1" <<< "$OUT"; }
+
+# Run svm with a clean environment. Answers to its prompts come from the
+# arguments of `answers` (one per line), stored in $INPUT.
+INPUT=""
+answers() { INPUT=$(printf '%s\n' "$@"); }
+svm() {
+    OUT=$(env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
+        NO_COLOR=1 SVM_HOME="$T_SVM" SVM_SSH_CONFIG="$WORK/ssh_config" \
+        timeout 180 bash "$ROOT/svm.sh" "$@" <<< "$INPUT" 2>&1)
+    RC=$?
+}
+
+# Decrypt a vault file with the master passphrase, using SVM's own code
+decrypt() {  # <vault file> <output file>
+    env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin SVM_HOME="$T_SVM" \
+        bash -c '
+        SCRIPT_DIR="$1"
+        for m in config ui security utils encryption; do source "$1/lib/$m.sh"; done
+        trap - EXIT
+        master_passphrase="$4"; passphrase="$4"
+        decrypt_vault "$2" "$3" >/dev/null 2>&1' _ "$ROOT" "$1" "$2" "$MASTER"
+}
+
+# Flip the lowest bit of one byte of a file
+flip_byte() {  # <file> <offset>
+    local b
+    b=$(xxd -s "$2" -l 1 -p "$1")
+    printf '%b' "$(printf '\\x%02x' $((0x$b ^ 1)))" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none
+}
+
+# ----------------------------------------------------------------------------
+section "Setup"
+for tool in openssl sshpass git ssh-keygen docker xxd nc; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+mkdir -p "$T_HOME"
+cat > "$WORK/ssh_config" <<EOF
+Host *
+    UserKnownHostsFile $WORK/known_hosts
+    GlobalKnownHostsFile /dev/null
+    LogLevel ERROR
+EOF
+
+docker build -q -t "$IMAGE" --build-arg BASE="${SVM_TEST_SSHD_BASE:-debian:bookworm-slim}" \
+    "$ROOT/tests/sshd" >/dev/null || die "could not build the sshd image"
+CONTAINER="svm-test-sshd-$$"
+docker run -d --rm --name "$CONTAINER" -e SVM_TEST_PASS="$SSH_PASS" \
+    -p "127.0.0.1:$PORT:22" "$IMAGE" >/dev/null || die "could not start the sshd container"
+for _ in $(seq 1 40); do
+    timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT && head -c 4 <&3" 2>/dev/null | grep -q SSH- && break
+    sleep 0.5
+done
+timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT && head -c 4 <&3" 2>/dev/null | grep -q SSH- ||
+    die "sshd did not come up on 127.0.0.1:$PORT"
+pass "sshd with password login on 127.0.0.1:$PORT (container $CONTAINER)"
+
+# ----------------------------------------------------------------------------
+section "Vault, server, list, connect, disconnect with a non-zero exit status"
+# First run: set the master passphrase, create vault t1, add a server whose
+# password has | $ spaces and a backslash, list, connect, run two commands
+# on the server and leave with "exit 3".
+answers "$MASTER" "$MASTER" \
+    v 1 t1 "" b \
+    2 web 127.0.0.1 "$SSH_USER" "$PORT" grp "test box" "$SSH_PASS" "" \
+    5 "" \
+    1 1 'echo REMOTE_OK_$((6*7))' 'exit 3'
+svm
+V1="$T_SVM/vaults/t1/.vault.enc"
+check "svm exits 0 after the session" test "$RC" -eq 0
+check "vault t1 created" test -f "$V1"
+check "server listed" has "127.0.0.1:$PORT"
+check "command ran on the server" has "REMOTE_OK_42"
+check "session reported as closed, exit status 3 shown" has "closed (last command exited with 3)"
+check "not reported as a failure" has_not "failed"
+CLOG="$T_SVM/vaults/t1/.connection.log"
+check "connection log: CONNECTION_SUCCESS with exit status 3" grep -q 'CONNECTION_SUCCESS.*exit status 3' "$CLOG"
+check "connection log: no CONNECTION_FAILED" bash -c '! grep -q CONNECTION_FAILED "$1"' _ "$CLOG"
+
+decrypt "$V1" "$WORK/v1.txt"
+stored=$(bash -c 'source "$1/lib/utils.sh"; IFS="|" read -r _ _ _ p _ < "$2"; decode_password "$p"' _ "$ROOT" "$WORK/v1.txt")
+check "password with | \$ space and backslash stored exactly" test "$stored" == "$SSH_PASS"
+check "vault file uses format 3.1 with a MAC line" bash -c \
+    'head -n1 "$1" | grep -q "^SVM:3.1:.*:hmac-sha256:" && sed -n 2p "$1" | grep -Eq "^MAC:[0-9a-f]{64}$"' _ "$V1"
+
+# Wrong password stored for a server: a real connection failure (255).
+# "localhost." (trailing dot): the same host under another address, since
+# svm refuses two servers with the same address.
+answers "$MASTER" 2 badpw localhost. "$SSH_USER" "$PORT" "" "" "wrong password" "" q
+svm
+answers "$MASTER" 'badpw'
+svm badpw
+check "wrong password is reported as a failed connection" has "SSH connection to 'badpw' failed"
+check "connection log: CONNECTION_FAILED for badpw" grep -q 'CONNECTION_FAILED.*badpw' "$CLOG"
+
+# ----------------------------------------------------------------------------
+section "Addresses: hostname and IPv6 accepted, leading '-' refused"
+answers "$MASTER" \
+    2 h1 "-oProxyCommand=touch $WORK/pwned" localhost "$SSH_USER" "$PORT" "" "" "$SSH_PASS" "" \
+    2 h2 "::1" root 2222 "" "" pw2 "" \
+    2 h3 "[2001:db8::7]" root 22 "" "" pw3 "" \
+    5 "" q
+svm
+check "value starting with '-' refused" has "Address cannot start with '-'"
+check "nothing was executed from it" test ! -e "$WORK/pwned"
+decrypt "$V1" "$WORK/v1.txt"
+check "hostname stored" grep -q '^h1|localhost|' "$WORK/v1.txt"
+check "IPv6 stored" grep -q '^h2|::1|' "$WORK/v1.txt"
+check "bracketed IPv6 stored without brackets" grep -q '^h3|2001:db8::7|' "$WORK/v1.txt"
+check "IPv6 shown as [addr]:port" has "[::1]:2222"
+check "no '-' address stored" bash -c '! grep -q "|-" "$1"' _ "$WORK/v1.txt"
+
+answers "$MASTER" 'echo HOSTNAME_OK' 'exit 0'
+svm h1
+check "connect by hostname (localhost)" has "HOSTNAME_OK"
+
+# ----------------------------------------------------------------------------
+section "Tampered vault is refused"
+cp -p "$V1" "$WORK/v1.good"
+hdr=$(head -n 2 "$V1" | wc -c)
+flip_byte "$V1" $((hdr + 21))     # after header, MAC line, "Salted__" and salt
+answers "$MASTER" 'echo SHOULD_NOT_RUN'
+svm web
+check "global search skips the flipped vault" has "Skipped vault 't1': it was modified"
+check "no connection was made" has_not "SHOULD_NOT_RUN"
+answers "$MASTER" 9 "" q
+svm
+check "opening it: 'was modified' error" has "was modified (integrity check failed)"
+check "security log: CRITICAL VAULT_MODIFIED" grep -q '\[CRITICAL\].*\[VAULT_MODIFIED\]' "$T_SVM/logs/.security.log"
+check "flipped vault does not decrypt" not decrypt "$V1" "$WORK/x"
+
+cp -p "$WORK/v1.good" "$V1"
+sed -i '1s/^\(SVM:[^:]*:[^:]*:[^:]*:\)[0-9]*/\11234567890/' "$V1"    # edit the timestamp
+answers "$MASTER" 9 "" q
+svm
+check "edited header (timestamp) refused" has "was modified"
+cp -p "$WORK/v1.good" "$V1"
+sed -i '1s/:600000:/:600001:/' "$V1"                                  # edit the iterations
+answers "$MASTER" 9 "" q
+svm
+check "edited header (iterations) refused" has "Decryption failed"
+cp -p "$WORK/v1.good" "$V1"
+answers "$MASTER" 9 "" q
+svm
+check "restored vault opens again" has "decrypted and verified"
+
+# ----------------------------------------------------------------------------
+section "Old v3.0 vault (no MAC): opens, warns, upgraded on save"
+LDIR="$T_SVM/vaults/legacy"
+mkdir -m 700 "$LDIR"
+printf 'old1|10.9.9.9|root|b64:%s|22||\n' "$(printf 'oldpw' | base64 -w0)" > "$WORK/legacy.txt"
+{
+    printf 'SVM:3.0:aes-256-cbc:sha512:1764000000:1000\n'
+    openssl enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha512 -salt -in "$WORK/legacy.txt" \
+        -pass fd:3 3< <(printf '%s' "$MASTER")
+} > "$LDIR/.vault.enc"
+chmod 600 "$LDIR/.vault.enc"
+cp -p "$LDIR/.vault.enc" "$WORK/legacy.enc"
+echo legacy > "$T_SVM/.current_vault"
+answers "$MASTER" 5 "" 2 newsrv 192.0.2.10 root 22 "" "" pw "" 5 "" q
+svm
+check "old vault opens and lists its server" has "old1"
+check "warned exactly once" test "$(count 'uses the old file format')" -eq 1
+check "upgraded to format 3.1 with a MAC" bash -c \
+    'head -n1 "$1" | grep -q "^SVM:3.1:" && sed -n 2p "$1" | grep -q "^MAC:"' _ "$LDIR/.vault.enc"
+check "marker written" test -f "$LDIR/.vault.authenticated"
+decrypt "$LDIR/.vault.enc" "$WORK/l.txt"
+check "both servers in the upgraded vault" bash -c 'grep -q "^old1|" "$1" && grep -q "^newsrv|" "$1"' _ "$WORK/l.txt"
+answers "$MASTER" 5 "" q
+svm
+check "no warning after the upgrade" has_not "old file format"
+cp -p "$WORK/legacy.enc" "$LDIR/.vault.enc"
+answers "$MASTER" 9 "" q
+svm
+check "putting the old (MAC-less) copy back is refused" has "already been upgraded"
+
+# ----------------------------------------------------------------------------
+section "Logs: no addresses or usernames; rotation"
+LOGS=("$T_SVM/logs/.security.log" "$T_SVM"/vaults/*/.connection.log)
+check "logs exist" test -s "${LOGS[0]}"
+check "no IPv4 address in the logs" bash -c '! grep -Eq "([0-9]{1,3}\.){3}[0-9]{1,3}" "$@"' _ "${LOGS[@]}"
+check "no IPv6 address or hostname in the logs" bash -c '! grep -Eq "::1|2001:db8|localhost" "$@"' _ "${LOGS[@]}"
+check "no server username in the logs" bash -c '! grep -q "$1" "${@:2}"' _ "$SSH_USER" "${LOGS[@]}"
+check "no local user@host in the security log" bash -c '! grep -qF "$1@" "$2"' _ "$(id -un)" "${LOGS[0]}"
+
+SLOG="$T_SVM/logs/.security.log"
+{
+    for i in $(seq 1 30); do echo "[$(date -u -d '-200 days' '+%F %T') UTC] [INFO] [SID:1] [SEED_OLD] $i"; done
+    for i in $(seq 1 1200); do echo "[$(date -u '+%F %T') UTC] [INFO] [SID:1] [SEED_NEW] $i"; done
+} >> "$SLOG"
+{
+    for i in $(seq 1 10); do echo "[$(date -d '-120 days' '+%F %T')] [SID:1] [SEED_OLD] $i"; done
+} > "$WORK/old.log"
+cat "$CLOG" >> "$WORK/old.log"; mv "$WORK/old.log" "$CLOG"
+echo "LOG_MAX_LINES=5" >> "$T_SVM/vaults/t1/.svm.conf"
+chmod 644 "$SLOG"
+INPUT=""
+svm --cleanup
+check "security log: entries older than 90 days removed" bash -c '! grep -q SEED_OLD "$1"' _ "$SLOG"
+# Rotation runs at startup; the run then appends its own events (same SID)
+run_sid=$(tail -n 1 "$SLOG" | grep -o 'SID:[0-9]*')
+check "security log: capped at 1000 lines at startup" test "$(grep -vc "$run_sid" "$SLOG")" -le 1000
+check "security log: newest entries kept" grep -q 'SEED_NEW\] 1200' "$SLOG"
+check "security log: mode 600" test "$(stat -c %a "$SLOG")" = 600
+check "connection log: old entries removed" bash -c '! grep -q SEED_OLD "$1"' _ "$CLOG"
+check "connection log: capped by the vault's LOG_MAX_LINES=5" test "$(wc -l < "$CLOG")" -le 5
+
+# ----------------------------------------------------------------------------
+section "update.sh: refuses unsigned and badly signed tags"
+U="$WORK/update"
+mkdir -p "$U/home" "$U/inst/signing-keys"
+export GIT_AUTHOR_NAME=Rel GIT_AUTHOR_EMAIL=rel@example.test GIT_COMMITTER_NAME=Rel GIT_COMMITTER_EMAIL=rel@example.test
+ssh-keygen -q -t ed25519 -N '' -C good -f "$U/good"
+ssh-keygen -q -t ed25519 -N '' -C evil -f "$U/evil"
+git clone -q "$ROOT" "$U/src"
+cp "$ROOT/update.sh" "$U/src/update.sh"
+echo 9.9.9 > "$U/src/VERSION"
+git -C "$U/src" commit -q -am "test release"
+echo 3.0.0 > "$U/inst/VERSION"
+echo "rel@example.test namespaces=\"git\" $(cut -d' ' -f1,2 "$U/good.pub")" > "$U/inst/signing-keys/allowed_signers"
+update() {
+    OUT=$(env -i HOME="$U/home" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+        bash "$ROOT/update.sh" --install-dir "$U/inst" --repo-url "$U/src" "$@" 2>&1)
+    RC=$?
+}
+tag() {  # <signing key name | "" for unsigned>
+    git -C "$U/src" tag -d v9.9.9 >/dev/null 2>&1
+    if [[ -z "$1" ]]; then
+        git -C "$U/src" tag -a v9.9.9 -m unsigned
+    else
+        git -C "$U/src" -c gpg.format=ssh -c user.signingkey="$U/$1.pub" tag -s v9.9.9 -m "$1"
+    fi
+}
+tag ""
+update
+check "unsigned tag: refused (exit 1)" test "$RC" -eq 1
+check "unsigned tag: says why" has "v9.9.9 is not signed"
+check "unsigned tag: nothing installed" grep -qx 3.0.0 "$U/inst/VERSION"
+tag evil
+update
+check "tag signed by an untrusted key: refused (exit 1)" test "$RC" -eq 1
+check "untrusted key: says why" has "bad or untrusted SSH signature"
+check "untrusted key: nothing installed" grep -qx 3.0.0 "$U/inst/VERSION"
+git -C "$U/src" tag -d v9.9.9 >/dev/null
+git -C "$U/src" tag v9.9.9
+update
+check "lightweight tag: refused" test "$RC" -eq 1
+tag good
+update
+check "tag signed by the trusted key: installed" bash -c 'test "$1" -eq 0 && grep -qx 9.9.9 "$2/VERSION"' _ "$RC" "$U/inst"
+check "BUILD_INFO records signature=yes" grep -qx 'signature=yes' "$U/inst/BUILD_INFO"
+echo 3.0.0 > "$U/inst/VERSION"
+cp "$ROOT/signing-keys/allowed_signers" "$U/inst/signing-keys/allowed_signers.orig"
+echo "rel@example.test namespaces=\"git\" $(cut -d' ' -f1,2 "$U/good.pub")" > "$U/inst/signing-keys/allowed_signers"
+tag evil
+update --insecure-skip-verify --dry-run
+check "--insecure-skip-verify: proceeds with a loud warning" bash -c \
+    'test "$1" -eq 0 && grep -q "SIGNATURE NOT VERIFIED" <<< "$2"' _ "$RC" "$OUT"
+
+# ----------------------------------------------------------------------------
+printf '\n%d passed, %d failed\n' "$N_PASS" "$N_FAIL"
+(( N_FAIL == 0 ))

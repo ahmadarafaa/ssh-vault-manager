@@ -7,7 +7,8 @@ macOS work.
 
 1. Fork the repository and create a branch: `git checkout -b feature/your-idea`
 2. Make your changes and run `shellcheck` on the scripts you touched.
-3. Test the flows you changed (a throwaway `SVM_HOME=$(mktemp -d)` keeps
+3. Run `tests/run.sh` (needs Docker; it starts a throwaway sshd on
+   127.0.0.1:2222 and never touches your own vaults or `~/.ssh`). Test the flows you changed (a throwaway `SVM_HOME=$(mktemp -d)` keeps
    your real vaults out of it). `bash svm.sh` runs the program from the
    clone without installing it.
 4. Add a line under `## [Unreleased]` in `CHANGELOG.md`.
@@ -39,6 +40,9 @@ ssh-vault-manager/
 ├── signing-keys/       # public keys that may sign release tags (checked by svm-update)
 ├── scripts/
 │   └── release.sh      # bump the version, date the changelog, commit and tag
+├── tests/
+│   ├── run.sh          # integration tests (Docker sshd on 127.0.0.1:2222)
+│   └── sshd/           # the test server's Dockerfile
 ├── install.sh          # installer
 ├── update.sh           # updater (svm-update)
 └── uninstall.sh        # uninstaller (svm-uninstall)

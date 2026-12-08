@@ -49,8 +49,9 @@ check_signing_key() {
             pub=$(<"$key")
         fi
         blob=$(awk '{print $2}' <<<"$pub")
-        [[ -n "$blob" ]] && grep -v '^[[:space:]]*#' "$SIGNERS" | grep -qF -- "$blob" ||
+        if [[ -z "$blob" ]] || ! grep -v '^[[:space:]]*#' "$SIGNERS" | grep -qF -- "$blob"; then
             die "your SSH signing key is not in signing-keys/allowed_signers; add it (and commit) first"
+        fi
     else
         command -v gpg >/dev/null 2>&1 || die "no signing set up: install gpg, or use an SSH key (gpg.format=ssh)"
         local fpr found=false

@@ -682,6 +682,7 @@ secure_network_operation() {
                 return $?
             elif command -v telnet >/dev/null 2>&1; then
                 # host and port as arguments, never spliced into the command string
+                # shellcheck disable=SC2016  # $1/$2 belong to the inner shell
                 timeout "$timeout" bash -c 'echo quit | telnet -- "$1" "$2"' _ "$host" "$port" 2>/dev/null | grep -q "Connected"
                 return $?
             else

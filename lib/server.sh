@@ -15,12 +15,22 @@
 #     refuses the connection if it later changes (protects against MITM).
 #   - "--" stops option parsing, so a username such as "-oProxyCommand=..."
 #     (e.g. from an imported vault) cannot be interpreted as an ssh option.
+#   - SVM_SSH_CONFIG, if set, is passed as "ssh -F <file>": that file is used
+#     instead of ~/.ssh/config (e.g. for a separate known_hosts file).
+_ssh_config_args() {
+    SSH_CONFIG_ARGS=()
+    if [[ -n "${SVM_SSH_CONFIG:-}" ]]; then
+        SSH_CONFIG_ARGS=(-F "$SVM_SSH_CONFIG")
+    fi
+}
+
 ssh_with_password() {
     local user="$1" host="$2" port="$3" pass="$4"
+    _ssh_config_args
     # The password is in memory now; no decrypted file should stay on disk
     # for the length of the SSH session.
     wipe_session_files
-    SSHPASS="$pass" sshpass -e ssh -p "$port" \
+    SSHPASS="$pass" sshpass -e ssh "${SSH_CONFIG_ARGS[@]}" -p "$port" \
         -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
         -o StrictHostKeyChecking=accept-new \
         -o NumberOfPasswordPrompts=1 \
@@ -36,7 +46,8 @@ ssh_connect() {
     else
         ui_hint "sshpass is not installed: type the password when ssh asks for it"
         wipe_session_files
-        ssh -p "$port" \
+        _ssh_config_args
+        ssh "${SSH_CONFIG_ARGS[@]}" -p "$port" \
             -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
             -o StrictHostKeyChecking=accept-new \
             -- "$user@$host"
