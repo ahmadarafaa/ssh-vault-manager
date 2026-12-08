@@ -13,7 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vaults in the old format (3.0 and earlier, no HMAC) still open, with a warning once per session, and are upgraded on the next save. Once a vault has been stored or opened with an HMAC, a marker next to it (`.vault.authenticated`) makes SVM refuse old-format copies of it, so the HMAC cannot be stripped off, also for downloads from Drive. Note: SVM 3.0 cannot open upgraded vaults; update every machine that syncs.
 - Header values (cipher, digest, iterations) are validated more strictly; iteration counts above 10,000,000 are refused.
 
+- Logs no longer contain server addresses or usernames, only server names. The security log no longer records the local `user@host`, and paths in both logs are shown relative to `~`.
+
 ### Changed
+- Log rotation: at startup SVM removes entries older than `LOG_RETENTION_DAYS` (new setting, default 90) from `logs/.security.log` and every vault's `.connection.log`, and caps each at `LOG_MAX_LINES` (default 1000). The security log used to grow without limit. Files are rewritten atomically with mode 600; no root or system logrotate needed (works on WSL).
 - Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.
 
 ## [3.0.0] - 2026-12-02

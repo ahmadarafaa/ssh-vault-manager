@@ -134,6 +134,12 @@ time SVM starts, or right away with `svm --cleanup`.
 | `SVM_RCLONE` | rclone program used for sync | found on `PATH`, `~/.local/bin`, `~/bin` |
 | `NO_COLOR`, `SVM_NO_COLOR` | Turn off colors (they are also off when output is piped) | not set |
 
+**Logs.** Both logs record server names only, never addresses or usernames.
+At every start SVM removes entries older than `LOG_RETENTION_DAYS` (default
+90) and keeps at most `LOG_MAX_LINES` lines (default 1000) per log; `0` turns
+a limit off. A vault's `.svm.conf` can set both for its `.connection.log`;
+the security log uses the defaults from `lib/config.sh`.
+
 `SVM_HOME` can be set for one run (`SVM_HOME=/mnt/usb/svm svm`) or in your
 shell profile. If you installed with `--data-dir`, the commands already set it.
 

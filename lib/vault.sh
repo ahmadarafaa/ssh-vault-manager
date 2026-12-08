@@ -114,6 +114,7 @@ MAX_LOGIN_ATTEMPTS=3
 CONNECTION_TIMEOUT=30
 CACHE_ENABLED=true
 LOG_MAX_LINES=1000
+LOG_RETENTION_DAYS=90
 VERIFY_INTEGRITY=true
 AUTO_BACKUP=true
 BACKUP_RETENTION=5
@@ -748,7 +749,7 @@ search_all_vaults() {
 
         ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
         STATS[connections_attempted]=$((STATS[connections_attempted]+1))
-        log_event "CONNECTION_ATTEMPT" "Global search → $name ($ip)" "$name|$ip"
+        log_event "CONNECTION_ATTEMPT" "Global search → $name" "$name"
 
         ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
         return $?
@@ -779,7 +780,7 @@ search_all_vaults() {
 
     ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
     STATS[connections_attempted]=$((STATS[connections_attempted]+1))
-    log_event "CONNECTION_ATTEMPT" "User selected $name ($ip)" "$name|$ip"
+    log_event "CONNECTION_ATTEMPT" "User selected $name" "$name"
 
     ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
 

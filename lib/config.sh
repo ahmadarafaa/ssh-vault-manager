@@ -45,7 +45,8 @@ declare -A CONFIG=(
     [LOG_NAME]=".connection.log"
     [BACKUP_PREFIX]="vault_backup"
     [CACHE_ENABLED]=true
-    [LOG_MAX_LINES]=1000
+    [LOG_MAX_LINES]=1000       # per log file; 0 = no limit (see svm_rotate_logs)
+    [LOG_RETENTION_DAYS]=90    # entries older than this are removed; 0 = keep
     [SEARCH_CACHE_SIZE]=100
     [SHRED_PASSES]=3
     [VERIFY_INTEGRITY]=true

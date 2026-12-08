@@ -235,7 +235,7 @@ add_server() {
     echo
     ui_ok "Server '$name' added ($username@$ip:$port)"
 
-    log_event "SERVER_ADDED" "Server added: $name ($ip)" "$name|$ip"
+    log_event "SERVER_ADDED" "Server added: $name" "$name"
     STATS[vault_operations]=$(( STATS[vault_operations] + 1 ))
 
     return 0
@@ -343,23 +343,23 @@ search_servers() {
             
             STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
             
-            log_event "CONNECTION_ATTEMPT" "Connecting to $name ($ip) from per-vault search" "$name|$ip"
+            log_event "CONNECTION_ATTEMPT" "Connecting to $name from per-vault search" "$name"
             
             if ! command -v sshpass >/dev/null 2>&1; then
                 _ssh_missing_sshpass "$port" "$username" "$ip"
                 STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-                log_event "CONNECTION_FAILED" "sshpass not available for $name ($ip)" "$name|$ip"
+                log_event "CONNECTION_FAILED" "sshpass not available for $name" "$name"
                 return 1
             fi
             
             if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
                 ui_ok "Session with '$name' closed"
                 STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
-                log_event "CONNECTION_SUCCESS" "Successfully connected to $name ($ip) via per-vault search" "$name|$ip"
+                log_event "CONNECTION_SUCCESS" "Successfully connected to $name via per-vault search" "$name"
             else
                 _ssh_failed "$name"
                 STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-                log_event "CONNECTION_FAILED" "SSH connection failed for $name ($ip) via per-vault search" "$name|$ip"
+                log_event "CONNECTION_FAILED" "SSH connection failed for $name via per-vault search" "$name"
                 return 1
             fi
             
@@ -412,32 +412,32 @@ connect() {
 
     STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
 
-    log_event "CONNECTION_ATTEMPT" "Attempting connection to $name ($ip)" "$name|$ip"
+    log_event "CONNECTION_ATTEMPT" "Attempting connection to $name" "$name"
 
     # Fail fast with a clear message if the port does not answer
     if ! secure_network_operation "test_connectivity" "$ip" "$port" "${CONFIG[CONNECTION_TIMEOUT]}"; then
         ui_err "Cannot reach $ip:$port"
         ui_hint "Check the network connection and that the port is open"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-        log_event "CONNECTION_FAILED" "Network connectivity failed for $name ($ip)" "$name|$ip"
+        log_event "CONNECTION_FAILED" "Network connectivity failed for $name" "$name"
         return 1
     fi
 
     if ! command -v sshpass >/dev/null 2>&1; then
         _ssh_missing_sshpass "$port" "$username" "$ip"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-        log_event "CONNECTION_FAILED" "sshpass not available for $name ($ip)" "$name|$ip"
+        log_event "CONNECTION_FAILED" "sshpass not available for $name" "$name"
         return 1
     fi
 
     if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
         ui_ok "Session with '$name' closed"
         STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
-        log_event "CONNECTION_SUCCESS" "Successfully connected to $name ($ip)" "$name|$ip"
+        log_event "CONNECTION_SUCCESS" "Successfully connected to $name" "$name"
     else
         _ssh_failed "$name"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-        log_event "CONNECTION_FAILED" "SSH connection failed for $name ($ip)" "$name|$ip"
+        log_event "CONNECTION_FAILED" "SSH connection failed for $name" "$name"
         return 1
     fi
 
@@ -586,7 +586,7 @@ remove_server() {
     chmod 600 "$tmp_servers_file"
 
     ui_ok "Server '${selected_name}' removed"
-    log_event "SERVER_REMOVED" "Server removed: $selected_name ($selected_ip)" "$selected_name|$selected_ip"
+    log_event "SERVER_REMOVED" "Server removed: $selected_name" "$selected_name"
     STATS[vault_operations]=$(( STATS[vault_operations] + 1 ))
 
     return 0
@@ -803,7 +803,7 @@ modify_server() {
 
     ui_ok "Server '$new_name' updated"
 
-    log_event "SERVER_MODIFIED" "Server modified: $current_name → $new_name ($new_ip)" "$new_name|$new_ip"
+    log_event "SERVER_MODIFIED" "Server modified: $current_name → $new_name" "$new_name"
     STATS[vault_operations]=$((${STATS[vault_operations]} + 1))
 
     return 0

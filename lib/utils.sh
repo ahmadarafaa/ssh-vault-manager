@@ -101,14 +101,15 @@ init_file_paths() {
     fi
 }
 
-# Append an entry to the vault's connection log; keeps it under
-# CONFIG[LOG_MAX_LINES] by dropping the older half when it grows past that.
-# Usage: log_event <TYPE> <message> [server info]
+# Append an entry to the vault's connection log. Name servers by their name
+# only: no addresses or usernames. The log is trimmed by svm_rotate_logs.
+# Usage: log_event <TYPE> <message> [server name]
 log_event() {
     local event_type="$1"
     local message="$2"
     local server_info="${3:-}"
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+    local timestamp
+    timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     local session_id="${SESSION_START}"
     # No vault selected: nothing to log to.
     # Explicit 0: a bare `return` inside the EXIT trap returns the status of the
@@ -116,16 +117,83 @@ log_event() {
     if [[ -z "$log_file" || ! -d "$(dirname "$log_file")" ]]; then
         return 0
     fi
+    message="${message//"$HOME"/\~}"
     local log_entry="[$timestamp] [SID:$session_id] [$event_type] $message"
     [[ -n "$server_info" ]] && log_entry="$log_entry [$server_info]"
     echo "$log_entry" >> "$log_file"
-    if [[ -f "$log_file" ]]; then
-        local line_count=$(wc -l < "$log_file")
-        if [[ $line_count -gt ${CONFIG[LOG_MAX_LINES]} ]]; then
-            tail -n $((${CONFIG[LOG_MAX_LINES]} / 2)) "$log_file" > "${log_file}.tmp"
-            mv "${log_file}.tmp" "$log_file"
-        fi
+    chmod 600 "$log_file" 2>/dev/null
+    return 0
+}
+
+# ============================================================================
+# LOG ROTATION
+# ============================================================================
+# Both logs (logs/.security.log and each vault's .connection.log) start every
+# line with "[YYYY-MM-DD ...". svm_rotate_log drops lines older than
+# <retention_days> days and then keeps only the newest <max_lines>; 0 turns a
+# limit off. Lines without a date are kept (subject to the line limit). The
+# file is rewritten atomically (temp file in the same folder, then renamed)
+# with mode 600, and only when something changes. Pure shell + awk, no root
+# or logrotate, so it works the same on WSL.
+
+# Usage: svm_rotate_log <file> <max_lines> <retention_days>
+svm_rotate_log() {
+    local file="$1" max="$2" days="$3" cutoff="" total kept tmp
+    [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 0
+    [[ "$max" =~ ^[0-9]{1,9}$ ]] || max="${CONFIG[LOG_MAX_LINES]}"
+    [[ "$days" =~ ^[0-9]{1,6}$ ]] || days="${CONFIG[LOG_RETENTION_DAYS]}"
+    max=$((10#$max)) days=$((10#$days))
+    if (( days > 0 )); then
+        cutoff=$(date -d "-$days days" '+%Y-%m-%d' 2>/dev/null) || cutoff=""
     fi
+    tmp=$(mktemp "$(dirname -- "$file")/.svm-log.XXXXXXXXXX") || return 1
+    # 1. drop old entries  2. keep the last <max> lines
+    if ! awk -v cutoff="$cutoff" '
+            cutoff != "" && /^\[[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ &&
+                substr($0, 2, 10) < cutoff { next }
+            { print }' "$file" |
+        if (( max > 0 )); then tail -n "$max"; else cat; fi > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    total=$(wc -l < "$file")
+    kept=$(wc -l < "$tmp")
+    if (( kept == total )); then
+        rm -f -- "$tmp"
+        chmod 600 "$file" 2>/dev/null
+        return 0
+    fi
+    chmod 600 "$tmp" && mv -f -- "$tmp" "$file" || { rm -f -- "$tmp"; return 1; }
+}
+
+# Read a numeric LOG_* setting from a vault's .svm.conf (empty if unset)
+_svm_conf_value() {  # <conf file> <key>
+    local key value
+    [[ -f "$1" ]] || return 0
+    while IFS='=' read -r key value; do
+        if [[ "$key" == "$2" ]]; then
+            value="${value//[\"\' ]/}"
+            [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
+            return 0
+        fi
+    done < "$1"
+    return 0
+}
+
+# Rotate the security log (default limits from config.sh) and every vault's
+# connection log (limits from that vault's .svm.conf, else the defaults).
+# Run once at startup.
+svm_rotate_logs() {
+    local dir conf
+    svm_rotate_log "$base_vault_dir/logs/.security.log" \
+        "${CONFIG[LOG_MAX_LINES]}" "${CONFIG[LOG_RETENTION_DAYS]}"
+    for dir in "$vaults_dir"/*/; do
+        [[ -d "$dir" && ! -L "${dir%/}" ]] || continue
+        conf="$dir${CONFIG[CONFIG_NAME]}"
+        svm_rotate_log "$dir${CONFIG[LOG_NAME]}" \
+            "$(_svm_conf_value "$conf" LOG_MAX_LINES)" "$(_svm_conf_value "$conf" LOG_RETENTION_DAYS)"
+    done
+    return 0
 }
 
 # Append this session's counters to the vault's .stats file (on exit)

@@ -134,7 +134,7 @@ validate_and_sanitize_server_input() {
     
     if [[ "$name" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
         ui_err "Server name contains invalid characters."
-        log_security_event "INVALID_INPUT" "Dangerous characters detected in server name: $name" "WARNING"
+        log_security_event "INVALID_INPUT" "Dangerous characters detected in a server name" "WARNING"
         return 1
     fi
     
@@ -163,7 +163,7 @@ validate_and_sanitize_server_input() {
     
     if [[ "$username" == *[\;\&\|\`\$\(\)\{\}\[\]\<\>]* ]]; then
         ui_err "Username contains invalid characters."
-        log_security_event "INVALID_INPUT" "Dangerous characters detected in username: $username" "WARNING"
+        log_security_event "INVALID_INPUT" "Dangerous characters detected in a username" "WARNING"
         return 1
     fi
     
@@ -252,15 +252,16 @@ setup_process_isolation() {
 
 # Append an event to logs/.security.log; CRITICAL events are also printed.
 # Usage: log_security_event <TYPE> <details> [INFO|WARNING|ERROR|CRITICAL]
-# Never pass secrets in <details>.
+# Never pass secrets, server addresses or usernames in <details>: name a
+# server by its name only. The log is trimmed by svm_rotate_logs.
 log_security_event() {
     local event_type="$1"
     local details="$2"
     local severity="${3:-INFO}"
-    local timestamp=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
-    local user=$(whoami)
-    local hostname=$(hostname)
+    local timestamp
+    timestamp=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     local session_id="$SESSION_START"
+    details="${details//"$HOME"/\~}"   # paths without the home directory
     
     local security_log
     if [[ "$SVM_TEST_MODE" == "true" ]]; then
@@ -273,7 +274,7 @@ log_security_event() {
     touch "$security_log" 2>/dev/null
     chmod 600 "$security_log" 2>/dev/null
     
-    echo "[$timestamp] [$severity] [$user@$hostname] [SID:$session_id] [$event_type] $details" >> "$security_log"
+    echo "[$timestamp] [$severity] [SID:$session_id] [$event_type] $details" >> "$security_log"
     
     if [[ "$severity" == "CRITICAL" ]]; then
         ui_err "security alert: $event_type - $details"

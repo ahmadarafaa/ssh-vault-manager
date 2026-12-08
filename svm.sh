@@ -84,6 +84,9 @@ main() {
     # power loss). Live sessions are never touched.
     cleanup_old_temp_files >/dev/null 2>&1 || true
 
+    # Drop old log entries and cap the size of every log
+    svm_rotate_logs >/dev/null 2>&1 || true
+
     # svm --cleanup: only sweep leftovers, no passphrase needed
     if [[ "${1:-}" == "--cleanup" ]]; then
         if (( ${STALE_DIRS_CLEANED:-0} > 0 )); then
