@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Install with one command: `curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/install.sh | sh` (or `wget -qO-`). Run that way, `install.sh` downloads the latest release from GitHub and records its commit; run from a clone it installs the files next to it, as before.
 
+### Security
+- Vaults are now authenticated (encrypt-then-MAC). Vault file format 3.1 adds an HMAC-SHA256 over the header line and the ciphertext, keyed by its own PBKDF2-derived key (separate salt, domain-separated from the encryption key). It is verified, without stopping at the first differing character, before anything is decrypted; on a mismatch SVM refuses the vault with a "was modified" error and a `CRITICAL` security event. Previously a bit flipped in the AES-CBC ciphertext (for example in the Google Drive copy) silently changed the decrypted server list, e.g. a server's address. The same check applies to vaults downloaded by sync and to imported files.
+- Vaults in the old format (3.0 and earlier, no HMAC) still open, with a warning once per session, and are upgraded on the next save. Once a vault has been stored or opened with an HMAC, a marker next to it (`.vault.authenticated`) makes SVM refuse old-format copies of it, so the HMAC cannot be stripped off, also for downloads from Drive. Note: SVM 3.0 cannot open upgraded vaults; update every machine that syncs.
+- Header values (cipher, digest, iterations) are validated more strictly; iteration counts above 10,000,000 are refused.
+
 ### Changed
 - Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.
 

@@ -192,8 +192,8 @@ cleanup() {
     if [[ ${#sensitive_vars[@]} -gt 0 ]]; then
         sanitize_memory_on_exit "${sensitive_vars[@]}" >/dev/null 2>&1
     fi
-    unset VAULT_CACHE
-    declare -gA VAULT_CACHE=()
+    unset VAULT_CACHE SVM_MAC_KEYS SVM_KEY
+    declare -gA VAULT_CACHE=() SVM_MAC_KEYS=()
     unset RATE_LIMITS
     declare -gA RATE_LIMITS=()
 

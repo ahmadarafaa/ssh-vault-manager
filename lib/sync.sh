@@ -405,13 +405,28 @@ _sync_pull() {
         return 1
     fi
     passphrase="$master_passphrase"
-    if [[ "$(head -c 4 -- "$enc")" != "SVM:" ]] || ! decrypt_vault "$enc" "$dec" 2>/dev/null; then
+    if [[ "$(head -c 4 -- "$enc")" != "SVM:" ]] ||
+        ! decrypt_vault "$enc" "$dec" "Drive copy of vault '$name'" 2>/dev/null; then
         shred -zfu -- "$enc" "$dec" 2>/dev/null; rm -f -- "$enc" "$dec"
-        SYNC_MSG="the Drive copy does not open with the master passphrase; not used"
-        log_security_event "SYNC_PULL_REJECTED" "Drive copy of vault '$name' did not decrypt" "WARNING"
+        if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
+            SYNC_MSG="the Drive copy was modified (integrity check failed); not used"
+        else
+            SYNC_MSG="the Drive copy does not open with the master passphrase; not used"
+            log_security_event "SYNC_PULL_REJECTED" "Drive copy of vault '$name' did not decrypt" "WARNING"
+        fi
         return 1
     fi
     shred -zfu -- "$dec" 2>/dev/null || rm -f -- "$dec"
+    # Old format (no MAC): only accepted for a vault never seen with a MAC here
+    if [[ "$SVM_DECRYPT_STATUS" == legacy ]]; then
+        if [[ -f "$dir/$SVM_MARKER_NAME" ]]; then
+            shred -zfu -- "$enc" 2>/dev/null; rm -f -- "$enc"
+            SYNC_MSG="the Drive copy has no integrity check but this vault was already upgraded; not used"
+            log_security_event "VAULT_MODIFIED" "Drive copy of vault '$name' was downgraded to the old format; not used" "CRITICAL"
+            return 1
+        fi
+        svm_warn_legacy "$dir/$SYNC_FILE" "Drive copy of vault '$name'"
+    fi
 
     if [[ ! -d "$dir" ]] && ! mkdir -m 700 -- "$dir"; then
         SYNC_MSG="cannot create $dir"; return 1
@@ -423,6 +438,7 @@ _sync_pull() {
     if tmp=$(mktemp "$dir/.svm-write.XXXXXXXXXX") && cat -- "$enc" > "$tmp" &&
         chmod 600 "$tmp" && mv -f -- "$tmp" "$dir/$SYNC_FILE"; then
         rm -f -- "$enc"
+        [[ "$SVM_DECRYPT_STATUS" == ok ]] && _svm_mark_authenticated "$dir/$SYNC_FILE"
         log_security_event "SYNC_PULL" "Vault '$name' downloaded from Google Drive" "INFO"
         return 0
     fi

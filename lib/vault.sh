@@ -109,7 +109,6 @@ save_default_config() {
 PBKDF2_ITERATIONS=600000
 CIPHER=aes-256-cbc
 DIGEST=sha512
-VAULT_VERSION=${SVM_VERSION%.*}
 PASSPHRASE_TIMEOUT=300
 MAX_LOGIN_ATTEMPTS=3
 CONNECTION_TIMEOUT=30
@@ -715,8 +714,12 @@ search_all_vaults() {
         tmp_file=$(create_svm_temp_file 'search')
         if ! decrypt_vault "$vault_file" "$tmp_file" >/dev/null 2>&1; then
             shred -zfu "$tmp_file" 2>/dev/null || rm -f "$tmp_file"
+            if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
+                ui_err "Skipped vault '$vault_name': it was modified (integrity check failed)"
+            fi
             continue
         fi
+        [[ "$SVM_DECRYPT_STATUS" == legacy ]] && svm_warn_legacy "$vault_file"
 
         while IFS= read -r line; do
             [[ -z "$line" || "$line" =~ ^# ]] && continue

@@ -109,6 +109,17 @@ re-encrypted). Backups and exports made before keep the old passphrase.
 
 ## When things go wrong
 
+**"vault was modified"**: the vault file no longer matches its HMAC, so it
+was changed after SVM saved it (on disk, or the copy on Google Drive) or got
+corrupted. SVM refuses to decrypt it and logs a `CRITICAL` event. Restore it
+from `vault_backup_<date>.enc` or `.vault.enc.before-sync` in the vault
+folder, or from another machine.
+
+**"old file format"**: the vault was saved by SVM 3.0 or earlier and has no
+HMAC yet. It still opens; the next save (add, modify or remove a server)
+upgrades it. Upgrade SVM on every machine you sync with first: older
+versions cannot open upgraded vaults.
+
 Decrypted data is wiped automatically when SVM exits, including on Ctrl+C,
 `kill`, a closed terminal or a dropped connection. If a session could not
 clean up (`kill -9`, a crash, a power cut), the leftovers are wiped the next
@@ -132,7 +143,8 @@ shell profile. If you installed with `--data-dir`, the commands already set it.
 ~/.svm/                              # or $SVM_HOME
 ├── vaults/
 │   ├── default/
-│   │   ├── .vault.enc               # the servers, encrypted
+│   │   ├── .vault.enc               # the servers, encrypted and authenticated (HMAC)
+│   │   ├── .vault.authenticated     # marker: this vault has an HMAC, refuse copies without one
 │   │   ├── .svm.conf                # vault settings
 │   │   ├── .connection.log          # connection history
 │   │   ├── .stats                   # session statistics

@@ -97,6 +97,10 @@ configuration and the data directory.
 
 - **Encryption**: vaults use AES-256-CBC through OpenSSL, with a key derived
   by PBKDF2-SHA512 (600,000 iterations) and a random salt on every save.
+- **Tamper detection**: every vault carries an HMAC-SHA256 (encrypt-then-MAC,
+  with its own PBKDF2-derived key) over its header and ciphertext. It is
+  checked before anything is decrypted, so a vault changed on disk or on
+  Google Drive is refused instead of silently connecting you somewhere else.
 - **Master passphrase**: checked against a PBKDF2-protected verifier. No fast
   hash of it is stored. svm quits after 3 wrong tries, and after 5 failed
   attempts in total (restarts included) it locks you out for 5 minutes.

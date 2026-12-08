@@ -4,17 +4,45 @@
 # ENCRYPTION MODULE
 # ============================================================================
 #
-# Vault file format:
-#   SVM:<vault_version>:<cipher>:<digest>:<timestamp>[:<pbkdf2_iterations>]
-#   <openssl enc output>
+# Vault file format 3.1 (encrypt-then-MAC):
+#   SVM:3.1:<cipher>:<digest>:<timestamp>:<iterations>:hmac-sha256:<mac_salt>:<key_check>
+#   MAC:<hex HMAC-SHA256 of the header line (with its newline) + the ciphertext>
+#   <openssl enc output: "Salted__", salt, ciphertext>
 #
-# The iterations field is newer than the others. Files without it (and legacy files
-# without any header) fall back to the current CONFIG values.
+# Two keys come from the passphrase, both with PBKDF2 (same digest and
+# iterations) but different random salts: openssl derives the encryption key
+# from the salt inside its own output; the MAC key comes from <mac_salt> and
+# is then passed through HMAC with a fixed label, so it can never equal the
+# encryption key. <key_check> (HMAC of another label with the MAC key) tells a
+# wrong passphrase apart from a modified file. The MAC covers the whole header,
+# so cipher, digest and iterations cannot be changed either, and it is checked
+# before anything is decrypted.
 #
-# Passphrases are never placed on a command line: they are handed to openssl
-# on file descriptor 3 from the shell builtin printf, so they do not show up
-# in `ps` or /proc/<pid>/cmdline.
+# Older files (format 3.0 and before: "SVM:<ver>:<cipher>:<digest>:<time>[:<iter>]",
+# or no header at all) have no MAC. They still open, with a warning, and are
+# rewritten in the current format on the next save. Once a vault in vaults/
+# has been stored or opened with a MAC, a marker file next to it makes svm
+# refuse the old format for it, so the MAC cannot be stripped off.
+#
+# Passphrases and keys are never placed on a command line: they are handed to
+# openssl on file descriptor 3 or through a pipe, from the shell builtin
+# printf, so they do not show up in `ps` or /proc/<pid>/cmdline.
 # ============================================================================
+
+SVM_MAC_ALG="hmac-sha256"
+SVM_MAC_LABEL="SVM vault MAC key v1"
+SVM_KCV_LABEL="SVM vault key check v1"
+SVM_MAX_ITER=10000000       # refuse absurd iteration counts from a header
+SVM_MARKER_NAME=".vault.authenticated"
+
+# Result of the last decrypt_vault: ok | legacy | badpass | modified | error
+SVM_DECRYPT_STATUS=""
+# MAC keys derived from the master passphrase this session ("salt:iter:digest"
+# -> key). Deriving one costs a full PBKDF2 run. Cleared by cleanup().
+declare -gA SVM_MAC_KEYS=()
+declare -gA SVM_LEGACY_WARNED=()   # files already warned about this session
+SVM_KEY=""                         # output of _svm_mac_key
+SVM_KCV=""
 
 # Fixed parameters for the master passphrase verifier file (.master_check).
 # uninstall.sh uses the same values, so keep the two in sync.
@@ -37,7 +65,141 @@ _svm_valid_cipher_params() {
     local cipher="$1" digest="$2" iter="$3"
     [[ "$cipher" =~ ^[A-Za-z0-9-]+$ ]] &&
         [[ "$digest" =~ ^[A-Za-z0-9-]+$ ]] &&
-        [[ "$iter" =~ ^[0-9]+$ ]] && ((iter >= 1))
+        [[ "$iter" =~ ^[0-9]{1,9}$ ]] && ((10#$iter >= 1 && 10#$iter <= SVM_MAX_ITER))
+}
+
+# ============================================================================
+# INTEGRITY (HMAC)
+# ============================================================================
+
+# Print hex as \xHH escapes for printf %b
+_svm_hex_to_esc() {
+    local hex="$1" out="" i
+    for ((i = 0; i < ${#hex}; i += 2)); do out+="\\x${hex:i:2}"; done
+    printf '%s' "$out"
+}
+
+# HMAC-SHA256 (RFC 2104) of stdin with a hex key of at most 64 bytes; prints
+# lowercase hex. Built on plain SHA-256 because `openssl dgst -hmac` and
+# `-macopt` take the key as a command-line argument. Here the padded key
+# reaches openssl through a pipe, from the printf builtin.
+_svm_hmac_sha256() {
+    local key="$1" ipad="" opad="" i b inner outer
+    [[ "$key" =~ ^[0-9A-Fa-f]*$ ]] && (( ${#key} % 2 == 0 && ${#key} <= 128 )) || return 1
+    for ((i = 0; i < 64; i++)); do
+        b=0
+        (( 2 * i < ${#key} )) && b=$((16#${key:2*i:2}))
+        printf -v ipad '%s\\x%02x' "$ipad" $((b ^ 0x36))
+        printf -v opad '%s\\x%02x' "$opad" $((b ^ 0x5c))
+    done
+    inner=$({ printf '%b' "$ipad"; cat; } | openssl dgst -sha256 -r) || return 1
+    inner="${inner%% *}"
+    [[ "$inner" =~ ^[0-9a-f]{64}$ ]] || return 1
+    outer=$({ printf '%b' "$opad"; printf '%b' "$(_svm_hex_to_esc "$inner")"; } |
+        openssl dgst -sha256 -r) || return 1
+    printf '%s' "${outer%% *}"
+}
+
+# Compare two hex strings without stopping at the first difference.
+# (A shell cannot promise constant time, but the work done does not depend
+# on where the strings differ.)
+_svm_hex_equal() {
+    local a="${1,,}" b="${2,,}" i diff=0
+    [[ "$a" =~ ^[0-9a-f]+$ && "$b" =~ ^[0-9a-f]+$ && ${#a} -eq ${#b} ]] || return 1
+    for ((i = 0; i < ${#a}; i++)); do
+        diff=$(( diff | (16#${a:i:1} ^ 16#${b:i:1}) ))
+    done
+    (( diff == 0 ))
+}
+
+# Derive the MAC key and key check for <passphrase> <mac_salt> <iter> <digest>
+# into SVM_KEY and SVM_KCV (globals, so the result can be cached: a $(...)
+# subshell could not update the cache). PBKDF2 runs inside `openssl enc -P`,
+# which reads the passphrase from fd 3; its first 32 bytes are the raw key.
+_svm_mac_key() {
+    local pass="$1" salt="$2" iter="$3" digest="$4" id="$2:$3:$4" out raw
+    SVM_KEY="" SVM_KCV=""
+    if [[ -n "${master_passphrase:-}" && "$pass" == "$master_passphrase" && -n "${SVM_MAC_KEYS[$id]:-}" ]]; then
+        SVM_KEY="${SVM_MAC_KEYS[$id]}"
+    else
+        out=$(_svm_openssl_enc "$pass" -aes-256-cbc -pbkdf2 -iter "$iter" -md "$digest" \
+            -S "$salt" -P 2>/dev/null) || return 1
+        raw="${out#*key=}"
+        raw="${raw%%[!0-9A-Fa-f]*}"
+        [[ ${#raw} -eq 64 ]] || return 1
+        SVM_KEY=$(printf '%s' "$SVM_MAC_LABEL" | _svm_hmac_sha256 "$raw") || return 1
+        if [[ -n "${master_passphrase:-}" && "$pass" == "$master_passphrase" ]]; then
+            SVM_MAC_KEYS[$id]="$SVM_KEY"
+        fi
+    fi
+    SVM_KCV=$(printf '%s' "$SVM_KCV_LABEL" | _svm_hmac_sha256 "$SVM_KEY") || return 1
+    SVM_KCV="${SVM_KCV:0:16}"
+}
+
+# MAC salt for a new save: with the master passphrase, reuse one already
+# derived this session (saves a PBKDF2 run); otherwise a fresh random one.
+_svm_mac_salt() {
+    local pass="$1" iter="$2" digest="$3" id
+    if [[ -n "${master_passphrase:-}" && "$pass" == "$master_passphrase" ]]; then
+        for id in "${!SVM_MAC_KEYS[@]}"; do
+            if [[ "$id" == *":$iter:$digest" ]]; then
+                printf '%s' "${id%%:*}"
+                return 0
+            fi
+        done
+    fi
+    openssl rand -hex 8
+}
+
+# Does a header format version carry a MAC? (3.1 and later)
+_svm_format_has_mac() {
+    local v="$1" major minor
+    [[ "$v" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+    major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]}))
+    (( major > 3 || (major == 3 && minor >= 1) ))
+}
+
+# Marker path for a vault file in vaults/<name>/ (empty for any other file:
+# exports, backups, downloads)
+_svm_vault_marker() {
+    local f="$1" dir
+    dir=$(dirname -- "$f")
+    if [[ "${f##*/}" == "${CONFIG[VAULT_NAME]}" && -n "${vaults_dir:-}" && "$(dirname -- "$dir")" == "$vaults_dir" ]]; then
+        printf '%s/%s' "$dir" "$SVM_MARKER_NAME"
+    fi
+}
+
+_svm_mark_authenticated() {
+    local marker
+    marker=$(_svm_vault_marker "$1")
+    if [[ -n "$marker" && ! -f "$marker" ]]; then
+        : > "$marker" && chmod 600 "$marker"
+    fi
+    return 0
+}
+
+# How a file is named in messages and logs: "vault 'name'" for vaults, the
+# path with ~ for anything else (logs must not need the full home path)
+_svm_file_label() {
+    local f="$1" d
+    if [[ -n "$(_svm_vault_marker "$f")" ]]; then
+        d=$(dirname -- "$f")
+        printf "vault '%s'" "${d##*/}"
+    else
+        printf '%s' "${f/#$HOME/\~}"
+    fi
+}
+
+# Warn (once per session and file) that a vault has no integrity protection.
+# Call after decrypt_vault returned with SVM_DECRYPT_STATUS=legacy.
+# Usage: svm_warn_legacy <file> [label]
+svm_warn_legacy() {
+    local file="$1" label="${2:-$(_svm_file_label "$1")}"
+    [[ -n "${SVM_LEGACY_WARNED[$file]:-}" ]] && return 0
+    SVM_LEGACY_WARNED[$file]=1
+    ui_warn "$label uses the old file format, which has no tamper protection."
+    ui_hint "It is upgraded automatically the next time it is saved (e.g. add, modify or remove a server)."
+    log_security_event "VAULT_LEGACY_FORMAT" "$label opened without integrity check (old format)" "WARNING"
 }
 
 # ============================================================================
@@ -175,7 +337,8 @@ encrypt_vault() {
     local cipher="${CONFIG[CIPHER]}"
     local digest="${CONFIG[DIGEST]}"
     local iter="${CONFIG[PBKDF2_ITERATIONS]}"
-    local vault_version="${CONFIG[VAULT_VERSION]//:/}"
+    local label
+    label=$(_svm_file_label "$output_file")
 
     if [[ ! -f "$input_file" ]]; then
         ui_err "Input file not found: $input_file"
@@ -184,83 +347,154 @@ encrypt_vault() {
 
     if ! _svm_valid_cipher_params "$cipher" "$digest" "$iter"; then
         ui_err "Invalid encryption settings in configuration (cipher/digest/iterations)."
-        log_security_event "ENCRYPTION_FAILED" "Invalid cipher parameters for: $output_file" "ERROR"
+        log_security_event "ENCRYPTION_FAILED" "Invalid cipher parameters for $label" "ERROR"
         return 1
     fi
+    iter=$((10#$iter))
 
-    local tmp_out
-    if ! tmp_out=$(mktemp "$(dirname -- "$output_file")/.svm-write.XXXXXXXXXX"); then
+    local dir tmp_ct tmp_out salt header mac key
+    dir=$(dirname -- "$output_file")
+    if ! tmp_ct=$(mktemp "$dir/.svm-write.XXXXXXXXXX") || ! tmp_out=$(mktemp "$dir/.svm-write.XXXXXXXXXX"); then
+        [[ -n "${tmp_ct:-}" ]] && rm -f -- "$tmp_ct"
         ui_err "Encryption failed: cannot create temporary file."
         return 1
     fi
 
-    if {
-        printf 'SVM:%s:%s:%s:%s:%s\n' "$vault_version" "$cipher" "$digest" "$(date +%s)" "$iter"
-        _svm_openssl_enc "$passphrase" "-$cipher" -pbkdf2 -iter "$iter" -md "$digest" -salt -in "$input_file"
-    } >"$tmp_out" 2>/dev/null && chmod 600 "$tmp_out" && mv -f -- "$tmp_out" "$output_file"; then
+    # 1. Ciphertext  2. MAC over header + ciphertext  3. header, MAC, ciphertext
+    if salt=$(_svm_mac_salt "$passphrase" "$iter" "$digest") && [[ "$salt" =~ ^[0-9a-f]{16}$ ]] &&
+        _svm_mac_key "$passphrase" "$salt" "$iter" "$digest" &&
+        key="$SVM_KEY" &&
+        header="SVM:$SVM_VAULT_FORMAT:$cipher:$digest:$(date +%s):$iter:$SVM_MAC_ALG:$salt:$SVM_KCV" &&
+        _svm_openssl_enc "$passphrase" "-$cipher" -pbkdf2 -iter "$iter" -md "$digest" -salt \
+            -in "$input_file" -out "$tmp_ct" 2>/dev/null &&
+        mac=$({ printf '%s\n' "$header"; cat -- "$tmp_ct"; } | _svm_hmac_sha256 "$key") &&
+        [[ "$mac" =~ ^[0-9a-f]{64}$ ]] &&
+        { printf '%s\nMAC:%s\n' "$header" "$mac"; cat -- "$tmp_ct"; } >"$tmp_out" &&
+        chmod 600 "$tmp_out" && mv -f -- "$tmp_out" "$output_file"; then
+        key=""
+        rm -f -- "$tmp_ct"
 
         if ! verify_file_ownership "$output_file" || ! verify_file_permissions "$output_file"; then
             ui_err "Encrypted file has unexpected owner or permissions: $output_file"
             return 1
         fi
 
-        log_security_event "VAULT_ENCRYPTED" "Vault encrypted successfully: $output_file" "INFO"
+        _svm_mark_authenticated "$output_file"
+        log_security_event "VAULT_ENCRYPTED" "Encrypted $label" "INFO"
         return 0
     else
+        key=""
         ui_err "Encryption failed."
-        rm -f -- "$tmp_out" 2>/dev/null
-        log_security_event "ENCRYPTION_FAILED" "Failed to encrypt vault: $input_file" "ERROR"
+        rm -f -- "$tmp_ct" "$tmp_out" 2>/dev/null
+        log_security_event "ENCRYPTION_FAILED" "Failed to encrypt $label" "ERROR"
         return 1
     fi
+}
+
+# Report a file that failed its integrity check
+_svm_report_modified() {  # <label> <reason>
+    log_security_event "VAULT_MODIFIED" "$1 was modified ($2); it was not decrypted" "CRITICAL"
+    ui_hint "Restore it from a backup (vault_backup_*.enc, .vault.enc.before-sync) or from another machine."
 }
 
 # Decrypt input_file into output_file using $passphrase.
 # Cipher, digest and iteration count are taken from the file header when
 # present, so changing the config does not lock you out of existing vaults.
+# A file with a MAC is decrypted only after the MAC matches. Sets
+# SVM_DECRYPT_STATUS (ok | legacy | badpass | modified | error); callers
+# should call svm_warn_legacy for "legacy".
+# Usage: decrypt_vault <input> <output> [label for messages]
 decrypt_vault() {
     local input_file="$1"
     local output_file="$2"
+    local label="${3:-}"
+    local LC_ALL=C     # byte lengths below
+    SVM_DECRYPT_STATUS=error
 
     if [[ ! -f "$input_file" ]]; then
         ui_err "Input file not found: $input_file"
         return 1
     fi
+    [[ -n "$label" ]] || label=$(_svm_file_label "$input_file")
 
     local cipher="${CONFIG[CIPHER]}"
     local digest="${CONFIG[DIGEST]}"
     local iter="${CONFIG[PBKDF2_ITERATIONS]}"
-    local has_header=false
+    local header="" macline="" fmt="" h_cipher="" h_digest="" h_iter="" mac_alg="" salt="" kcv="" extra=""
+    local offset=1     # where the openssl data starts (tail -c +offset)
 
-    # Read only 4 bytes: a legacy file is binary and may contain NUL bytes.
+    # Read only 4 bytes first: a legacy file is binary and may contain NUL bytes.
     if [[ "$(head -c 4 -- "$input_file")" == "SVM:" ]]; then
-        has_header=true
-        local first_line h_cipher h_digest h_iter
-        first_line=$(head -n 1 -- "$input_file")
-        IFS=':' read -r _ _ h_cipher h_digest _ h_iter <<<"$first_line"
+        { IFS= read -r header; IFS= read -r macline || true; } < "$input_file"
+        IFS=':' read -r _ fmt h_cipher h_digest _ h_iter mac_alg salt kcv extra <<<"$header"
         cipher="${h_cipher:-$cipher}"
         digest="${h_digest:-$digest}"
         iter="${h_iter:-$iter}"
+        offset=$(( ${#header} + 2 ))
     fi
 
     if ! _svm_valid_cipher_params "$cipher" "$digest" "$iter"; then
         ui_err "Vault header or configuration has invalid encryption settings."
-        log_security_event "DECRYPTION_FAILED" "Invalid cipher parameters for: $input_file" "ERROR"
+        log_security_event "DECRYPTION_FAILED" "Invalid cipher parameters in $label" "ERROR"
+        [[ -n "$header" ]] && _svm_format_has_mac "$fmt" && SVM_DECRYPT_STATUS=modified
+        rm -f -- "$output_file" 2>/dev/null
+        return 1
+    fi
+    iter=$((10#$iter))
+
+    local has_mac=false
+    if [[ -n "$header" ]] && _svm_format_has_mac "$fmt"; then
+        has_mac=true
+        if [[ "$mac_alg" != "$SVM_MAC_ALG" || ! "$salt" =~ ^[0-9a-f]{16}$ || ! "$kcv" =~ ^[0-9a-f]{16}$ ||
+              -n "$extra" || ! "$macline" =~ ^MAC:[0-9a-f]{64}$ ]]; then
+            SVM_DECRYPT_STATUS=modified
+            _svm_report_modified "$label" "malformed header"
+            rm -f -- "$output_file" 2>/dev/null
+            return 1
+        fi
+        offset=$(( offset + ${#macline} + 1 ))
+
+        local key mac
+        if ! _svm_mac_key "$passphrase" "$salt" "$iter" "$digest"; then
+            ui_err "Could not derive the vault keys."
+            return 1
+        fi
+        key="$SVM_KEY"
+        if ! _svm_hex_equal "$SVM_KCV" "$kcv"; then
+            key=""
+            SVM_DECRYPT_STATUS=badpass
+            rm -f -- "$output_file" 2>/dev/null
+            ui_err "Decryption failed: wrong passphrase, or the file header was modified."
+            log_security_event "DECRYPTION_FAILED" "Wrong passphrase (or modified header) for $label" "ERROR"
+            return 1
+        fi
+        mac=$({ printf '%s\n' "$header"; tail -c +"$offset" -- "$input_file"; } | _svm_hmac_sha256 "$key") || mac=""
+        key=""
+        if ! _svm_hex_equal "$mac" "${macline#MAC:}"; then
+            SVM_DECRYPT_STATUS=modified
+            _svm_report_modified "$label" "integrity check failed"
+            rm -f -- "$output_file" 2>/dev/null
+            return 1
+        fi
+    elif [[ -n "$(_svm_vault_marker "$input_file")" && -f "$(_svm_vault_marker "$input_file")" ]]; then
+        # Already stored with a MAC once: the old format means it was stripped
+        SVM_DECRYPT_STATUS=modified
+        _svm_report_modified "$label" "old format without integrity check, but it had already been upgraded"
+        rm -f -- "$output_file" 2>/dev/null
         return 1
     fi
 
-    local ok=false
-    if [[ "$has_header" == true ]]; then
-        tail -n +2 -- "$input_file" |
-            _svm_openssl_enc "$passphrase" -d "-$cipher" -pbkdf2 -iter "$iter" -md "$digest" \
-                -out "$output_file" 2>/dev/null && ok=true
-    else
+    if tail -c +"$offset" -- "$input_file" |
         _svm_openssl_enc "$passphrase" -d "-$cipher" -pbkdf2 -iter "$iter" -md "$digest" \
-            -in "$input_file" -out "$output_file" 2>/dev/null && ok=true
-    fi
-
-    if [[ "$ok" == true ]]; then
+            -out "$output_file" 2>/dev/null; then
         chmod 600 "$output_file" 2>/dev/null
-        log_security_event "VAULT_DECRYPTED" "Vault decrypted successfully: $input_file" "INFO"
+        if [[ "$has_mac" == true ]]; then
+            SVM_DECRYPT_STATUS=ok
+            _svm_mark_authenticated "$input_file"
+        else
+            SVM_DECRYPT_STATUS=legacy
+        fi
+        log_security_event "VAULT_DECRYPTED" "Decrypted $label" "INFO"
         return 0
     fi
 
@@ -268,7 +502,8 @@ decrypt_vault() {
     # Remove the partial output so a later save_vault cannot write an empty
     # or truncated file over the real vault.
     rm -f -- "$output_file" 2>/dev/null
-    log_security_event "DECRYPTION_FAILED" "Failed to decrypt vault: $input_file" "ERROR"
+    [[ "$has_mac" == true ]] || SVM_DECRYPT_STATUS=badpass
+    log_security_event "DECRYPTION_FAILED" "Failed to decrypt $label" "ERROR"
     return 1
 }
 
@@ -325,9 +560,11 @@ check_file() {
         PASSPHRASE_TIMESTAMP=$(date +%s)
 
         if ! decrypt_vault "$servers_file" "$tmp_servers_file"; then
-            ui_err "Failed to decrypt vault. Check your master passphrase."
+            [[ "$SVM_DECRYPT_STATUS" == modified ]] ||
+                ui_err "Failed to decrypt vault. Check your master passphrase."
             return 1
         fi
+        [[ "$SVM_DECRYPT_STATUS" == legacy ]] && svm_warn_legacy "$servers_file"
 
         chmod 600 "$tmp_servers_file"
         log_event "VAULT_LOADED" "Existing vault decrypted and loaded: $servers_file"

@@ -365,11 +365,16 @@ import_vault() {
         temp_file="$(create_svm_temp_file 'import')"
         
         passphrase="$import_pass"
-        if ! decrypt_vault "$import_file" "$temp_file"; then
-            ui_err "Failed to decrypt import file. Check the password."
+        if ! decrypt_vault "$import_file" "$temp_file" "import file ${import_file/#$HOME/\~}"; then
+            if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
+                ui_err "The import file was modified (integrity check failed). Nothing was imported."
+            else
+                ui_err "Failed to decrypt import file. Check the password."
+            fi
             shred -zfu "$temp_file" 2>/dev/null
             return
         fi
+        [[ "$SVM_DECRYPT_STATUS" == legacy ]] && svm_warn_legacy "$import_file" "The import file"
         
         if ! validate_vault_format "$temp_file"; then
             ui_err "Invalid vault format in decrypted import file."

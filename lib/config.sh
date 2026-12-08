@@ -22,6 +22,11 @@ read_version_file() {
 SVM_VERSION=$(read_version_file)
 export SVM_VERSION
 
+# Vault file format written to the header of every vault (see encryption.sh).
+# Independent of the program version: it only changes when the file layout
+# does. 3.1 added the HMAC; files with an older (or no) format still open.
+SVM_VAULT_FORMAT="3.1"
+
 # Default vault settings. A vault's .svm.conf can override them (see
 # load_config in vault.sh). Some keys are stored and validated but not yet
 # used by any feature: PASSPHRASE_TIMEOUT, CACHE_ENABLED, SEARCH_CACHE_SIZE,
@@ -31,7 +36,7 @@ declare -A CONFIG=(
     [PBKDF2_ITERATIONS]=600000
     [CIPHER]="aes-256-cbc"
     [DIGEST]="sha512"
-    [VAULT_VERSION]="${SVM_VERSION%.*}"  # major.minor, written to vault headers
+    [VAULT_VERSION]="$SVM_VAULT_FORMAT"  # informational; headers use SVM_VAULT_FORMAT
     [PASSPHRASE_TIMEOUT]=300
     [MAX_LOGIN_ATTEMPTS]=3
     [CONNECTION_TIMEOUT]=30

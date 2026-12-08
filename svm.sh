@@ -197,10 +197,15 @@ main() {
             passphrase="$master_passphrase"   # every vault uses the master passphrase
             if ! decrypt_vault "$servers_file" "$tmp_servers_file" 2>/dev/null; then
                 safe_memory_wipe "passphrase" 2>/dev/null || true
+                if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
+                    ui_err "Vault '$current_vault_name' was modified (integrity check failed); not opened."
+                    exit 1
+                fi
                 ui_info "No servers found in vault '$current_vault_name'."
                 ui_hint "Run svm and press 2 to add a server"
                 exit 0
             fi
+            [[ "$SVM_DECRYPT_STATUS" == legacy ]] && svm_warn_legacy "$servers_file"
         else
             ui_info "Vault '$current_vault_name' is empty."
             ui_hint "Run svm and press 2 to add a server"
