@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Many checks run small scripts with bash -c '...' "$args": the single
 # quotes are deliberate, the inner shell expands them.
 # shellcheck disable=SC2016

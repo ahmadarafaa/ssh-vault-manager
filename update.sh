@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================================
 # SSH Vault Manager - updater (run it as: svm-update)
 # ============================================================================

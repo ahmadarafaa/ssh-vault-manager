@@ -63,6 +63,12 @@ The `VERSION` file holds the version number; nothing else needs editing.
    creates the signed tag `v3.1.0`.
 3. Publish with `git push --follow-tags`. Users get it with `svm-update`.
 
+## License
+
+SVM is licensed under GPL-3.0-or-later. By contributing you agree that your
+changes are released under the same license. New shell scripts start with
+`# SPDX-License-Identifier: GPL-3.0-or-later` after the shebang line.
+
 ## Security problems
 
 Please report them privately to the maintainer rather than in a public issue.

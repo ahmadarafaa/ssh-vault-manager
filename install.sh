@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================================
 # SSH Vault Manager - installer
 # ============================================================================
@@ -78,7 +79,7 @@ die()     { err "$*"; exit 1; }
 
 usage() {
     if [ -n "$SCRIPT_DIR" ]; then
-        sed -n '7,21p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '8,22p' "$0" | sed 's/^# \{0,1\}//'
     else
         echo "Options: https://github.com/$REPO#installation"
     fi

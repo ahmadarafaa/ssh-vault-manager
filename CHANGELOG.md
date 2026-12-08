@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/release.sh` creates signed tags (`git tag -s`, SSH or GPG key) and refuses to start if your signing key is not listed in `signing-keys/`.
 
 ### Changed
+- License changed from MIT to GPL-3.0-or-later, starting with this release. Every shell script carries an `SPDX-License-Identifier: GPL-3.0-or-later` header. Releases up to and including 3.0.0 remain available under the MIT License.
 - Log rotation: at startup SVM removes entries older than `LOG_RETENTION_DAYS` (new setting, default 90) from `logs/.security.log` and every vault's `.connection.log`, and caps each at `LOG_MAX_LINES` (default 1000). The security log used to grow without limit. Files are rewritten atomically with mode 600; no root or system logrotate needed (works on WSL).
 - Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.
 

@@ -1,6 +1,6 @@
 # SSH Vault Manager (SVM)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![Shell: Bash](https://img.shields.io/badge/Shell-Bash%204%2B-blue.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20WSL-lightgrey.svg)](#installation)
 [![Release](https://img.shields.io/github/v/release/ahmadarafaa/ssh-vault-manager?label=Release)](https://github.com/ahmadarafaa/ssh-vault-manager/releases)
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/ahmadarafaa/ssh-vault-manager/main/
 
 Piping a script from the internet into your shell is a matter of trust. If
 you would rather read it first (we would), it is
-[install.sh](install.sh), about 400 lines of plain shell. Or install from a clone:
+[install.sh](install.sh), about 470 lines of plain shell. Or install from a clone:
 
 ```sh
 git clone https://github.com/ahmadarafaa/ssh-vault-manager.git
@@ -132,4 +132,12 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Copyright (c) 2025-2026 Ahmed Arafa.
+
+SVM is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
+
+Releases up to and including 3.0.0 were published under the MIT License and
+remain available under it.
