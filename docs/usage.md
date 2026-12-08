@@ -10,6 +10,7 @@ run, see the [README](../README.md).
 - [Configuration](#configuration)
 - [What lives in the data directory](#what-lives-in-the-data-directory)
 - [Updating](#updating)
+- [Trusting the release key](#trusting-the-release-key)
 - [Uninstalling](#uninstalling)
 
 ## The main menu
@@ -186,8 +187,49 @@ svm-update --dry-run  # show what would change
 svm-update --force    # reinstall even if up to date
 ```
 
-Updates replace the program only; vaults and settings are not touched. The
-previous version is kept in `~/svm-backup-before-update-<date>`, just in case.
+`svm-update` installs the newest release tag (`vX.Y.Z`), never unreleased
+code from `main`, and only if the tag is signed by a trusted release key
+(next section). Otherwise it stops and installs nothing.
+`--insecure-skip-verify` overrides that, with a loud warning; use it only for
+testing. Updates replace the program only; vaults and settings are not
+touched. The previous version is kept in `~/svm-backup-before-update-<date>`,
+just in case.
+
+## Trusting the release key
+
+Every release tag is signed by the maintainer, with an SSH key or a GPG key.
+SVM knows which keys to trust from the `signing-keys/` folder:
+
+- `signing-keys/allowed_signers`: SSH public keys, in `ssh-keygen`'s
+  allowed signers format (`<email> namespaces="git" ssh-ed25519 AAAA...`).
+- `signing-keys/gpg_fingerprints`: GPG key fingerprints, one per line. The
+  public keys may be shipped next to it as `*.asc`; otherwise import the key
+  into your own keyring (`gpg --import`).
+
+**Where the keys come from.** `svm-update` checks a new release with the
+keys of the version you already have installed
+(`~/.local/share/opt/ssh-vault-manager/signing-keys/`), never with keys from
+the download it is checking. A key change therefore has to arrive in a
+release signed by the previous key. `install.sh`, run through `curl`, uses
+the keys published on GitHub (the same source as the installer itself);
+without `git` it cannot check signatures and says so.
+
+**Pinning keys yourself.** To trust keys you checked yourself (for example,
+compared with the maintainer through another channel), put them in
+`~/.config/svm/allowed_signers` or `~/.config/svm/gpg_fingerprints`. These
+take precedence over the shipped files. `SVM_ALLOWED_SIGNERS` and
+`SVM_GPG_FINGERPRINTS` can point to other files.
+
+To check a release by hand in a clone:
+
+```sh
+git -c gpg.ssh.allowedSignersFile=signing-keys/allowed_signers verify-tag v3.1.0   # SSH
+git verify-tag --raw v3.1.0     # GPG: look for VALIDSIG with a listed fingerprint
+```
+
+Releases up to v3.0.0 were not signed. The first signed release has to be
+installed with `install.sh` from a clone, or with
+`svm-update --insecure-skip-verify` after checking the tag by hand.
 
 ## Uninstalling
 

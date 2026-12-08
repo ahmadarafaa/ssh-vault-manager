@@ -69,6 +69,8 @@ sh install.sh --wrapper ~/bin/vault         # call the command "vault" instead o
 sh install.sh --restore ~/svm-backup-<date> # restore a backup made by svm-uninstall
 ```
 
+The installer and `svm-update` install the newest signed release tag and
+check its signature (see [Trusting the release key](docs/usage.md#trusting-the-release-key)).
 To update, run `svm-update`; to remove SVM, `svm-uninstall` (your vaults are
 kept unless you ask otherwise). See the [usage guide](docs/usage.md#updating).
 

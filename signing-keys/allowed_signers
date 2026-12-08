@@ -1,0 +1,7 @@
+# SSH keys allowed to sign SVM release tags (git tag -s with gpg.format=ssh).
+# svm-update and install.sh refuse a release whose tag is not signed by one
+# of these keys. One key per line, in ssh-keygen's allowed signers format:
+#
+#   <email> namespaces="git" ssh-ed25519 AAAA... comment
+#
+# See "Trusting the release key" in docs/usage.md.

@@ -14,6 +14,8 @@
 #                       svm-update and svm-uninstall are placed next to it
 #   --data-dir DIR      where vaults and logs are kept (default: $SVM_HOME or ~/.svm)
 #   --restore DIR       restore vaults from a backup made by svm-uninstall
+#   --insecure-skip-verify  install a downloaded release even if its signature
+#                       cannot be verified (dangerous; for testing only)
 #   -h, --help          show this help
 #
 # Running it again upgrades the program in place; existing vaults are kept.
@@ -23,7 +25,8 @@
 #      and git are optional)
 #   2. Copies the program to the install directory: the files next to this
 #      script, or, when there are none (run through curl), the latest release
-#      downloaded from GitHub
+#      tag (vX.Y.Z) from GitHub, whose signature is verified when git is
+#      installed
 #   3. Prepares the data directory: keeps existing data, restores a backup,
 #      or creates an empty "default" vault
 #   4. Creates the svm, svm-update and svm-uninstall commands, which remember
@@ -56,6 +59,7 @@ INSTALL_DIR="${INSTALL_DIR:-$XDG_DATA_HOME/opt/ssh-vault-manager}"
 WRAPPER_LINK="${WRAPPER_LINK:-$XDG_BIN_HOME/svm}"
 DATA_DIR="${SVM_HOME:-${SVM_CONFIG_DIR:-$HOME/.svm}}"
 RESTORE_DIR=""
+SKIP_VERIFY=false
 
 # ---------------------------------------------------------------- output ---
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${SVM_NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
@@ -74,7 +78,7 @@ die()     { err "$*"; exit 1; }
 
 usage() {
     if [ -n "$SCRIPT_DIR" ]; then
-        sed -n '7,19p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '7,21p' "$0" | sed 's/^# \{0,1\}//'
     else
         echo "Options: https://github.com/$REPO#installation"
     fi
@@ -120,6 +124,7 @@ while [ $# -gt 0 ]; do
         --wrapper)     need_value "$1" $#; WRAPPER_LINK=$2; shift 2 ;;
         --data-dir)    need_value "$1" $#; DATA_DIR=$2; shift 2 ;;
         --restore)     need_value "$1" $#; RESTORE_DIR=$2; shift 2 ;;
+        --insecure-skip-verify) SKIP_VERIFY=true; shift ;;
         -h|--help)     usage 0 ;;
         *)             err "Unknown option: $1"; usage 1 >&2 ;;
     esac
@@ -151,28 +156,92 @@ fetch() {
     fi
 }
 
-# Download and unpack the latest release into DOWNLOAD_DIR/src. GitHub's
-# archives record their commit in the tar header ("comment=<id>").
+# The highest vX.Y.Z tag of the repository (git, else the GitHub API)
+latest_tag() {
+    if command -v git >/dev/null 2>&1; then
+        git ls-remote --tags --refs "https://github.com/$REPO.git" 'v*' 2>/dev/null
+    else
+        fetch "https://api.github.com/repos/$REPO/tags?per_page=100" |
+            sed -n 's#.*"name": *"\([^"]*\)".*#refs/tags/\1#p'
+    fi | sed -n 's#.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' |
+        sort -V | tail -n 1
+}
+
+# A file with at least one non-comment line
+has_keys() { [ -f "$1" ] && grep -qv '^[[:space:]]*\(#.*\)\{0,1\}$' "$1"; }
+
+# Verify the signature of tag $1 in the clone $2 with the release keys:
+# ~/.config/svm/ if you put them there, else the ones published on GitHub
+# (the same source you trust for this installer). Same rules as update.sh.
+verify_tag() {
+    keydir="${XDG_CONFIG_HOME:-$HOME/.config}/svm"
+    raw="https://raw.githubusercontent.com/$REPO/main/signing-keys"
+    if git -C "$2" cat-file tag "refs/tags/$1" 2>/dev/null | grep -q -- '-----BEGIN SSH SIGNATURE-----'; then
+        signers="$keydir/allowed_signers"
+        if ! has_keys "$signers"; then
+            signers="$DOWNLOAD_DIR/allowed_signers"
+            fetch "$raw/allowed_signers" > "$signers" 2>/dev/null || return 1
+        fi
+        has_keys "$signers" &&
+            git -C "$2" -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$1" >/dev/null 2>&1
+    elif git -C "$2" cat-file tag "refs/tags/$1" 2>/dev/null | grep -q -- '-----BEGIN PGP SIGNATURE-----'; then
+        fprs="$keydir/gpg_fingerprints"
+        if ! has_keys "$fprs"; then
+            fprs="$DOWNLOAD_DIR/gpg_fingerprints"
+            fetch "$raw/gpg_fingerprints" > "$fprs" 2>/dev/null || return 1
+        fi
+        has_keys "$fprs" || return 1
+        for fpr in $(git -C "$2" verify-tag --raw "$1" 2>&1 |
+            awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $3; print $NF }'); do
+            grep -v '^[[:space:]]*#' "$fprs" | tr -d ' \t' | grep -qix -- "$fpr" && return 0
+        done
+        return 1
+    else
+        return 1
+    fi
+}
+
+# Download the latest release tag into DOWNLOAD_DIR/src. With git, the tag
+# is cloned and its signature verified (refused if it fails, unless
+# --insecure-skip-verify). Without git, GitHub's archive of the tag is used;
+# it cannot be verified, which is said loudly. GitHub's archives record their
+# commit in the tar header ("comment=<id>").
 DOWNLOAD_COMMIT=""
+DOWNLOAD_VERIFIED=no
 download_release() {
     section "Downloading the latest release"
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
         die "curl or wget is needed to download SVM"
-    command -v tar >/dev/null 2>&1 || die "tar is needed to unpack the download"
-    tag=$(fetch "https://api.github.com/repos/$REPO/releases/latest" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || tag=""
-    case "$tag" in
-        ''|*[!0-9.v]*) die "Could not find the latest release on GitHub (https://github.com/$REPO/releases)" ;;
-    esac
+    tag=$(latest_tag) || tag=""
+    [ -n "$tag" ] || die "Could not find a release tag (vX.Y.Z) on GitHub (https://github.com/$REPO/tags)"
     DOWNLOAD_DIR=$(mktemp -d)
-    fetch "https://github.com/$REPO/archive/refs/tags/$tag.tar.gz" > "$DOWNLOAD_DIR/svm.tar.gz" ||
-        die "Download of $tag failed"
-    mkdir "$DOWNLOAD_DIR/src"
-    tar -xzf "$DOWNLOAD_DIR/svm.tar.gz" -C "$DOWNLOAD_DIR/src" --strip-components=1 ||
-        die "Could not unpack the download"
+    if command -v git >/dev/null 2>&1; then
+        git clone --quiet --depth 1 --branch "$tag" "https://github.com/$REPO.git" "$DOWNLOAD_DIR/src" \
+            >/dev/null 2>&1 || die "Download of $tag failed"
+        DOWNLOAD_COMMIT=$(git -C "$DOWNLOAD_DIR/src" rev-parse --short HEAD 2>/dev/null) || DOWNLOAD_COMMIT=""
+        if verify_tag "$tag" "$DOWNLOAD_DIR/src"; then
+            DOWNLOAD_VERIFIED=yes
+            ok "Signature of $tag verified"
+        elif [ "$SKIP_VERIFY" = true ]; then
+            DOWNLOAD_VERIFIED=skipped
+            warn "${C_BOLD}SIGNATURE OF $tag NOT VERIFIED (--insecure-skip-verify).${C_OFF}"
+            warn "${C_BOLD}This code may not come from the SVM maintainer.${C_OFF}"
+        else
+            die "The signature of $tag could not be verified; nothing was installed. See https://github.com/$REPO/blob/main/docs/usage.md#trusting-the-release-key"
+        fi
+    else
+        command -v tar >/dev/null 2>&1 || die "tar is needed to unpack the download"
+        fetch "https://github.com/$REPO/archive/refs/tags/$tag.tar.gz" > "$DOWNLOAD_DIR/svm.tar.gz" ||
+            die "Download of $tag failed"
+        mkdir "$DOWNLOAD_DIR/src"
+        tar -xzf "$DOWNLOAD_DIR/svm.tar.gz" -C "$DOWNLOAD_DIR/src" --strip-components=1 ||
+            die "Could not unpack the download"
+        DOWNLOAD_COMMIT=$(gzip -dc "$DOWNLOAD_DIR/svm.tar.gz" | head -c 1024 | tr -d '\0' |
+            sed -n 's/.*comment=\([0-9a-f]\{7\}\)[0-9a-f]\{33\}.*/\1/p') || DOWNLOAD_COMMIT=""
+        warn "${C_BOLD}git is not installed, so the signature of $tag cannot be verified.${C_OFF}"
+        warn "Install git and run the installer again for a verified install."
+    fi
     [ -f "$DOWNLOAD_DIR/src/svm.sh" ] || die "The download does not contain SVM"
-    DOWNLOAD_COMMIT=$(gzip -dc "$DOWNLOAD_DIR/svm.tar.gz" | head -c 1024 | tr -d '\0' |
-        sed -n 's/.*comment=\([0-9a-f]\{7\}\)[0-9a-f]\{33\}.*/\1/p') || DOWNLOAD_COMMIT=""
     SCRIPT_DIR="$DOWNLOAD_DIR/src"
     ok "Downloaded $tag"
 }
@@ -254,6 +323,7 @@ BUILD_MODIFIED=no
 if [ -n "$DOWNLOAD_DIR" ]; then
     BUILD_COMMIT=${DOWNLOAD_COMMIT:-unknown}
     BUILD_SOURCE="https://github.com/$REPO"
+    BUILD_SIGNATURE=$DOWNLOAD_VERIFIED
 else
     BUILD_COMMIT=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT=unknown
     BUILD_SOURCE=$SCRIPT_DIR
@@ -267,6 +337,7 @@ fi
     echo "modified=$BUILD_MODIFIED"
     echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "source=$BUILD_SOURCE"
+    [ -z "${BUILD_SIGNATURE:-}" ] || echo "signature=$BUILD_SIGNATURE"
 } > "$STAGE/BUILD_INFO"
 
 UPGRADE=false

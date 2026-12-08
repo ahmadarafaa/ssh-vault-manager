@@ -1,0 +1,3 @@
+# Fingerprints (40 hex digits) of GPG keys allowed to sign SVM release tags.
+# The matching public keys can be shipped next to this file as *.asc.
+# See "Trusting the release key" in docs/usage.md.

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Logs no longer contain server addresses or usernames, only server names. The security log no longer records the local `user@host`, and paths in both logs are shown relative to `~`.
 
+- `svm-update` installs the newest `vX.Y.Z` release tag instead of the tip of `main`, and only after `git verify-tag` succeeds with a trusted release key (`signing-keys/allowed_signers` for SSH, `signing-keys/gpg_fingerprints` for GPG), taken from the installed version or `~/.config/svm/`. `--insecure-skip-verify` overrides this with a loud warning. `install.sh` (through curl) also installs the newest `vX.Y.Z` tag and verifies it when git is installed.
+- `scripts/release.sh` creates signed tags (`git tag -s`, SSH or GPG key) and refuses to start if your signing key is not listed in `signing-keys/`.
+
 ### Changed
 - Log rotation: at startup SVM removes entries older than `LOG_RETENTION_DAYS` (new setting, default 90) from `logs/.security.log` and every vault's `.connection.log`, and caps each at `LOG_MAX_LINES` (default 1000). The security log used to grow without limit. Files are rewritten atomically with mode 600; no root or system logrotate needed (works on WSL).
 - Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.

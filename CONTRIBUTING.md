@@ -36,6 +36,7 @@ ssh-vault-manager/
 │   ├── menu.sh         # menus, import and export
 │   ├── sync.sh         # Google Drive sync through rclone
 │   └── utils.sh        # shared helpers, statistics, exit cleanup
+├── signing-keys/       # public keys that may sign release tags (checked by svm-update)
 ├── scripts/
 │   └── release.sh      # bump the version, date the changelog, commit and tag
 ├── install.sh          # installer
@@ -47,10 +48,15 @@ ssh-vault-manager/
 
 The `VERSION` file holds the version number; nothing else needs editing.
 
+0. Once: set up tag signing (`git config gpg.format ssh` and
+   `git config user.signingkey ~/.ssh/<key>.pub`, or a GPG key) and add the
+   public key to `signing-keys/allowed_signers` (or its fingerprint to
+   `signing-keys/gpg_fingerprints`). `svm-update` refuses unsigned releases,
+   and `release.sh` refuses to start if your key is not listed there.
 1. List the changes under `## [Unreleased]` in `CHANGELOG.md` and commit them.
 2. Run `scripts/release.sh 3.1.0`. It checks the new version is higher, writes
    `VERSION`, turns `[Unreleased]` into `[3.1.0] - <date>`, then commits and
-   tags `v3.1.0`.
+   creates the signed tag `v3.1.0`.
 3. Publish with `git push --follow-tags`. Users get it with `svm-update`.
 
 ## Security problems
