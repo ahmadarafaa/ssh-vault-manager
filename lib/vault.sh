@@ -747,11 +747,11 @@ search_all_vaults() {
         IFS='|' read -r name ip username password port group info <<< "${found_servers[0]}"
         vault_name="${found_vaults[0]}"
 
-        ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
+        ui_step "Connecting to $name ($username@$(format_host_port "$ip" "$port")) from vault '$vault_name'"
         STATS[connections_attempted]=$((STATS[connections_attempted]+1))
         log_event "CONNECTION_ATTEMPT" "Global search → $name" "$name"
 
-        ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
+        run_ssh_session "$name" "$username" "$ip" "$port" "$password"
         return $?
     fi
 
@@ -778,11 +778,11 @@ search_all_vaults() {
     IFS='|' read -r name ip username password port group info <<< "${found_servers[$idx]}"
     vault_name="${found_vaults[$idx]}"
 
-    ui_step "Connecting to $name ($username@$ip:$port) from vault '$vault_name'"
+    ui_step "Connecting to $name ($username@$(format_host_port "$ip" "$port")) from vault '$vault_name'"
     STATS[connections_attempted]=$((STATS[connections_attempted]+1))
     log_event "CONNECTION_ATTEMPT" "User selected $name" "$name"
 
-    ssh_connect "$username" "$ip" "$port" "$(decode_password "$password")"
+    run_ssh_session "$name" "$username" "$ip" "$port" "$password" || true
 
     cleanup
     exit 0

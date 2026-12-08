@@ -79,7 +79,7 @@ kept unless you ask otherwise). See the [usage guide](docs/usage.md#updating).
 1. Run `svm`. The first run asks you to choose a **master passphrase**. It
    protects every vault, and there is no recovery if you forget it, so pick
    one you will remember (and your colleagues won't guess).
-2. Press `2` to add a server: name, IP address, username (default `root`),
+2. Press `2` to add a server: name, address (IPv4, IPv6 or hostname), username (default `root`),
    port (default `22`), group, notes and password.
 3. Press `1` to connect, then type the server's number or name.
 

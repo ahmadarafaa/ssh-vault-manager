@@ -255,7 +255,7 @@ cleanup() {
     # 2. Secrets in memory
     local var
     for var in "passphrase" "master_passphrase" "password" "input_pass" "export_pass1" "export_pass2" "import_pass" "SYNC_KEY"; do
-        safe_memory_wipe "$var" >/dev/null 2>&1
+        unset_secret "$var" >/dev/null 2>&1
     done
     if [[ ${#sensitive_vars[@]} -gt 0 ]]; then
         sanitize_memory_on_exit "${sensitive_vars[@]}" >/dev/null 2>&1

@@ -183,7 +183,7 @@ main() {
             vault_path="$vaults_dir/$vault_arg"
             if [[ -d "$vault_path" ]]; then
                 if [[ -n "$vault" && "$vault" != "$vault_path" ]]; then
-                    safe_memory_wipe "passphrase" 2>/dev/null || true
+                    unset_secret "passphrase" 2>/dev/null || true
                 fi
                 
                 vault="$vault_path"
@@ -199,7 +199,7 @@ main() {
         if [[ -f "$servers_file" ]]; then
             passphrase="$master_passphrase"   # every vault uses the master passphrase
             if ! decrypt_vault "$servers_file" "$tmp_servers_file" 2>/dev/null; then
-                safe_memory_wipe "passphrase" 2>/dev/null || true
+                unset_secret "passphrase" 2>/dev/null || true
                 if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
                     ui_err "Vault '$current_vault_name' was modified (integrity check failed); not opened."
                     exit 1

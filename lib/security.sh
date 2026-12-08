@@ -123,7 +123,7 @@ validate_and_sanitize_server_input() {
     local username="$4"
     
     name=$(sanitize_input "$name" 50)
-    ip=$(sanitize_input "$ip" 15)
+    ip=$(sanitize_input "$ip" 253)
     port=$(sanitize_input "$port" 5)
     username=$(sanitize_input "$username" 30)
     
@@ -138,18 +138,10 @@ validate_and_sanitize_server_input() {
         return 1
     fi
     
-    if ! [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-        ui_err "Invalid IP address format."
+    if ! validate_host "$ip"; then
+        ui_err "Invalid address: use an IPv4 or IPv6 address or a hostname."
         return 1
     fi
-    
-    IFS='.' read -r -a ip_parts <<< "$ip"
-    for part in "${ip_parts[@]}"; do
-        if [[ $part -gt 255 ]]; then
-            ui_err "Invalid IP address: octets must be 0-255."
-            return 1
-        fi
-    done
     
     if ! [[ "$port" =~ ^[0-9]+$ ]] || [[ $port -lt 1 ]] || [[ $port -gt 65535 ]]; then
         ui_err "Invalid port number: must be 1-65535."
@@ -168,6 +160,100 @@ validate_and_sanitize_server_input() {
     fi
     
     return 0
+}
+
+# ============================================================================
+# SERVER ADDRESSES
+# ============================================================================
+# An address must be something ssh takes after "user@" as a host and nothing
+# else: no leading "-" (ssh option injection), no "|" (record separator),
+# no spaces or "@".
+
+_valid_ipv4() {
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local i
+    for i in 1 2 3 4; do
+        (( 10#${BASH_REMATCH[i]} <= 255 )) || return 1
+    done
+}
+
+# IPv6 in any standard notation (::, embedded IPv4, optional %zone)
+_valid_ipv6() {
+    local addr="${1%%\%*}" zone left right g n=0
+    local -a groups=()
+    if [[ "$1" == *%* ]]; then
+        zone="${1#*%}"
+        [[ "$zone" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || return 1
+    fi
+    [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ && "$addr" == *:* ]] || return 1
+    if [[ "$addr" == *.* ]]; then          # ::ffff:192.0.2.1
+        _valid_ipv4 "${addr##*:}" || return 1
+        addr="${addr%:*}:0:0"
+    fi
+    if [[ "$addr" == *::* ]]; then
+        left="${addr%%::*}" right="${addr#*::}"
+        [[ "$right" != *::* ]] || return 1
+        addr="$left${left:+${right:+:}}$right"
+        n=1                                 # "::" stands for at least one group
+    fi
+    if [[ -n "$addr" ]]; then
+        [[ "$addr" != :* && "$addr" != *: ]] || return 1
+        IFS=':' read -r -a groups <<< "$addr"
+        for g in "${groups[@]}"; do
+            [[ "$g" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+        done
+    fi
+    if (( n == 1 )); then
+        (( ${#groups[@]} <= 7 ))
+    else
+        (( ${#groups[@]} == 8 ))
+    fi
+}
+
+# 0 for an IPv4 address, an IPv6 address or a hostname (RFC 1123 labels:
+# letters, digits and "-", not at the start or end of a label). Only digits
+# and dots must be a valid IPv4 address, so 10.0.0.256 is refused.
+validate_host() {
+    local h="$1"
+    [[ -n "$h" && ${#h} -le 253 ]] || return 1
+    if [[ "$h" =~ ^[0-9.]+$ ]]; then
+        _valid_ipv4 "$h"
+    elif [[ "$h" == *:* ]]; then
+        _valid_ipv6 "$h"
+    else
+        [[ "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$ ]]
+    fi
+}
+
+# Read an address typed by the user: trims spaces and the brackets of
+# "[2001:db8::1]". Prints the reason and returns 1 if it is not valid.
+# Usage: host=$(normalize_host_input "$answer")
+normalize_host_input() {
+    local h="$1"
+    h="${h#"${h%%[![:space:]]*}"}"
+    h="${h%"${h##*[![:space:]]}"}"
+    if [[ "$h" == \[*\] ]]; then
+        h="${h#[}"
+        h="${h%]}"
+    fi
+    if [[ -z "$h" ]]; then
+        ui_err "Address cannot be empty" >&2
+        return 1
+    fi
+    if [[ "$h" == -* ]]; then
+        ui_err "Address cannot start with '-'" >&2
+        return 1
+    fi
+    if ! validate_host "$h"; then
+        ui_err "Not a valid address: use an IPv4 or IPv6 address or a hostname" >&2
+        return 1
+    fi
+    printf '%s' "$h"
+}
+
+# host:port for display, with brackets around IPv6 addresses
+format_host_port() {
+    if [[ "$1" == *:* ]]; then printf '[%s]:%s' "$1" "$2"; else printf '%s:%s' "$1" "$2"; fi
 }
 
 # Log an error to the security log and print it.
@@ -517,38 +603,32 @@ secure_directory_operation() {
 }
 
 # ============================================================================
-# CLEARING SECRETS FROM VARIABLES
+# FORGETTING SECRETS
 # ============================================================================
-# Bash has no way to overwrite the memory a value occupied. What these
-# functions really do is unset the variable, so the secret is no longer
-# reachable from the script. Core dumps are disabled separately (svm.sh).
+# Bash cannot overwrite the memory a value occupied, so nothing here clears
+# memory. unset_secret only unsets the variable: the secret is no longer
+# reachable from the script, but its bytes may stay in the process's memory
+# until reused. Core dumps are disabled (svm.sh), so they cannot leak it.
 
-# Unset a variable and log it. The printf/dd "passes" only write to
-# /dev/null; they are harmless but do not touch the variable's memory.
-safe_memory_wipe() {
-    var_name="$1"
-    var_value="${!var_name}"
-
-    printf '\377%.0s' $(seq 1 ${#var_value}) > /dev/null 2>&1
-    printf '\0%.0s' $(seq 1 ${#var_value}) > /dev/null 2>&1
-    dd if=/dev/urandom bs=1 count=${#var_value} >/dev/null 2>&1
-
-    unset $var_name
-    log_security_event "VARIABLE_WIPED" "Sensitive variable $var_name wiped securely" "INFO"
+# Unset the variable named $1 (in the nearest scope that has it).
+unset_secret() {
+    local var_name="$1"
+    [[ "$var_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    unset "$var_name"
 }
 
 # Unset every variable named in an array (or a single variable).
 # Usage: sanitize_memory_on_exit <array_or_variable_name>
 sanitize_memory_on_exit() {
-    local array_name="$1"
+    local array_name="$1" var
     local array_ref="$array_name[@]"
-    
+
     if declare -p "$array_name" 2>/dev/null | grep -q '^declare \-a'; then
         for var in "${!array_ref}"; do
-            safe_memory_wipe "$var"
+            unset_secret "$var"
         done
     else
-        safe_memory_wipe "$array_name"
+        unset_secret "$array_name"
     fi
 }
 
@@ -588,7 +668,7 @@ secure_exec() {
 #   0 if the port answers (nc or telnet; falls back to ping, which only
 #   shows the host is up)
 # secure_network_operation validate_host <host>
-#   0 for a valid IPv4 address or domain name
+#   same as validate_host
 secure_network_operation() {
     local operation="$1"
     local host="$2"
@@ -601,7 +681,8 @@ secure_network_operation() {
                 timeout "$timeout" nc -z "$host" "$port" 2>/dev/null
                 return $?
             elif command -v telnet >/dev/null 2>&1; then
-                timeout "$timeout" bash -c "echo quit | telnet $host $port" 2>/dev/null | grep -q "Connected"
+                # host and port as arguments, never spliced into the command string
+                timeout "$timeout" bash -c 'echo quit | telnet -- "$1" "$2"' _ "$host" "$port" 2>/dev/null | grep -q "Connected"
                 return $?
             else
                 timeout "$timeout" ping -c 1 "$host" >/dev/null 2>&1
@@ -610,19 +691,8 @@ secure_network_operation() {
             ;;
             
         "validate_host")
-            if [[ "$host" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-                IFS='.' read -r -a ip_parts <<< "$host"
-                for part in "${ip_parts[@]}"; do
-                    if [[ $part -gt 255 ]]; then
-                        return 1
-                    fi
-                done
-                return 0
-            elif [[ "$host" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-                return 0
-            else
-                return 1
-            fi
+            validate_host "$host"
+            return $?
             ;;
             
         *)

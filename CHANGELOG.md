@@ -12,15 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vaults are now authenticated (encrypt-then-MAC). Vault file format 3.1 adds an HMAC-SHA256 over the header line and the ciphertext, keyed by its own PBKDF2-derived key (separate salt, domain-separated from the encryption key). It is verified, without stopping at the first differing character, before anything is decrypted; on a mismatch SVM refuses the vault with a "was modified" error and a `CRITICAL` security event. Previously a bit flipped in the AES-CBC ciphertext (for example in the Google Drive copy) silently changed the decrypted server list, e.g. a server's address. The same check applies to vaults downloaded by sync and to imported files.
 - Vaults in the old format (3.0 and earlier, no HMAC) still open, with a warning once per session, and are upgraded on the next save. Once a vault has been stored or opened with an HMAC, a marker next to it (`.vault.authenticated`) makes SVM refuse old-format copies of it, so the HMAC cannot be stripped off, also for downloads from Drive. Note: SVM 3.0 cannot open upgraded vaults; update every machine that syncs.
 - Header values (cipher, digest, iterations) are validated more strictly; iteration counts above 10,000,000 are refused.
-
 - Logs no longer contain server addresses or usernames, only server names. The security log no longer records the local `user@host`, and paths in both logs are shown relative to `~`.
-
 - `svm-update` installs the newest `vX.Y.Z` release tag instead of the tip of `main`, and only after `git verify-tag` succeeds with a trusted release key (`signing-keys/allowed_signers` for SSH, `signing-keys/gpg_fingerprints` for GPG), taken from the installed version or `~/.config/svm/`. `--insecure-skip-verify` overrides this with a loud warning. `install.sh` (through curl) also installs the newest `vX.Y.Z` tag and verifies it when git is installed.
 - `scripts/release.sh` creates signed tags (`git tag -s`, SSH or GPG key) and refuses to start if your signing key is not listed in `signing-keys/`.
 
 ### Changed
 - Log rotation: at startup SVM removes entries older than `LOG_RETENTION_DAYS` (new setting, default 90) from `logs/.security.log` and every vault's `.connection.log`, and caps each at `LOG_MAX_LINES` (default 1000). The security log used to grow without limit. Files are rewritten atomically with mode 600; no root or system logrotate needed (works on WSL).
 - Shorter README: requirements are part of Installation; the menu, Google Drive sync, configuration, data directory, updating and uninstalling moved to `docs/usage.md`; contributing, the project layout and the release steps moved to `CONTRIBUTING.md`.
+
+### Fixed
+- A session that ended normally was counted and logged as a failed connection when the last command on the server exited non-zero (e.g. `exit 3`), because ssh returns the remote exit status. Only status 255 (ssh's own error) counts as a failure now; with sshpass a wrong password also gives 255 (`NumberOfPasswordPrompts=1`). Global search now records the outcome too.
+- Servers can be added and modified with a hostname or an IPv6 address (brackets are accepted, e.g. `[2001:db8::1]`), not only dotted IPv4. Addresses are validated, so a value starting with `-` (an ssh option) is refused. Modify no longer cuts addresses to 15 characters.
+- Connecting from a vault no longer refuses to run without sshpass: like global search, it falls back to plain ssh and you type the password.
+- `safe_memory_wipe` claimed to wipe memory but only unset the variable, unquoted, and left a copy of the secret in a global variable. Replaced by `unset_secret`, which unsets the variable and says what it does (and does not) do.
+- The telnet fallback of the connectivity check no longer builds a shell command from the address.
+- `svm-update` stopped silently on installs without a `BUILD_INFO` file.
 
 ## [3.0.0] - 2026-12-02
 ### Changed

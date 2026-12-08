@@ -23,6 +23,7 @@ ssh_with_password() {
     SSHPASS="$pass" sshpass -e ssh -p "$port" \
         -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
         -o StrictHostKeyChecking=accept-new \
+        -o NumberOfPasswordPrompts=1 \
         -- "$user@$host"
 }
 
@@ -33,12 +34,38 @@ ssh_connect() {
     if command -v sshpass >/dev/null 2>&1; then
         ssh_with_password "$user" "$host" "$port" "$pass"
     else
+        ui_hint "sshpass is not installed: type the password when ssh asks for it"
         wipe_session_files
         ssh -p "$port" \
             -o ConnectTimeout="${CONFIG[CONNECTION_TIMEOUT]}" \
             -o StrictHostKeyChecking=accept-new \
             -- "$user@$host"
     fi
+}
+
+# Run an SSH session to a stored server and record how it went.
+# ssh exits with the status of the remote shell's last command (after
+# "exit 3" on the server it returns 3), so only 255, ssh's own error status,
+# means the connection failed. sshpass gets one password try
+# (NumberOfPasswordPrompts=1), so a wrong password is also reported as 255.
+# Usage: run_ssh_session <name> <user> <host> <port> <stored password>
+run_ssh_session() {
+    local name="$1" user="$2" host="$3" port="$4" rc=0
+    ssh_connect "$user" "$host" "$port" "$(decode_password "$5")" || rc=$?
+    if (( rc == 255 )); then
+        _ssh_failed "$name"
+        STATS[connections_failed]=$((STATS[connections_failed] + 1))
+        log_event "CONNECTION_FAILED" "SSH connection to $name failed" "$name"
+        return 1
+    fi
+    if (( rc == 0 )); then
+        ui_ok "Session with '$name' closed"
+    else
+        ui_ok "Session with '$name' closed (last command exited with $rc)"
+    fi
+    STATS[connections_successful]=$((STATS[connections_successful] + 1))
+    log_event "CONNECTION_SUCCESS" "Session with $name ended (exit status $rc)" "$name"
+    return 0
 }
 
 # Validate a free-text server field before it is stored.
@@ -85,7 +112,7 @@ validate_server_record() {
 server_table_row() {
     local num="$1" name ip user _pw port group info
     IFS='|' read -r name ip user _pw port group info <<< "$2"
-    ui_row "$num" "$name" "$ip:${port:-22}" "$user" "$group" "${3-$info}"
+    ui_row "$num" "$name" "$(format_host_port "$ip" "${port:-22}")" "$user" "$group" "${3-$info}"
 }
 
 # Print a numbered table of records: print_server_table <record line>...
@@ -145,13 +172,7 @@ _bad_server_choice() {
     fi
 }
 
-# Messages shared by the connection paths
-_ssh_missing_sshpass() {  # <port> <user> <ip>
-    ui_err "sshpass is required for password login"
-    ui_hint "Install it: sudo apt install sshpass  (or: sudo dnf install sshpass)"
-    ui_hint "Or connect manually: ssh -p $1 $2@$3"
-}
-
+# Message shared by the connection paths
 _ssh_failed() {  # <name>
     ui_err "SSH connection to '$1' failed"
     ui_hint "Check that the host is reachable, sshd is running and no firewall blocks the port"
@@ -164,22 +185,8 @@ add_server() {
     ui_label "Name"; read -r name
 
     while true; do
-        ui_label "IP address"; read -r ip
-        if [[ -z "$ip" ]]; then
-            ui_err "IP address cannot be empty"; continue
-        fi
-        if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            ui_err "Invalid IP address format (expected a.b.c.d)"; continue
-        fi
-        IFS='.' read -r -a parts <<< "$ip"
-        local valid=true
-        for p in "${parts[@]}"; do
-            if (( p < 0 || p > 255 )); then
-                valid=false; break
-            fi
-        done
-        $valid || { ui_err "Each IP part must be between 0 and 255"; continue; }
-        break
+        ui_label "Address" "" "(IP or hostname)"; read -r ip
+        ip=$(normalize_host_input "$ip") && break
     done
 
     ui_label "Username" "root"; read -r username
@@ -210,11 +217,11 @@ add_server() {
             [[ -z "$line" || "$line" =~ ^# ]] && continue
             IFS='|' read -r existing_name existing_ip existing_user existing_pass existing_port existing_group existing_info <<< "$line"
 
-            if [[ "$existing_ip" == "$ip" ]]; then
+            if [[ "${existing_ip,,}" == "${ip,,}" ]]; then
                 echo
-                ui_err "A server with IP ${existing_ip} already exists:"
+                ui_err "A server with address ${existing_ip} already exists:"
                 ui_kv "Name" "$existing_name" 8
-                ui_kv "Address" "$existing_user@$existing_ip:$existing_port" 8
+                ui_kv "Address" "$existing_user@$(format_host_port "$existing_ip" "$existing_port")" 8
                 [[ -n "$existing_group" ]] && ui_kv "Group" "$existing_group" 8
                 [[ -n "$existing_info"  ]] && ui_kv "Info" "$existing_info" 8
                 return 1
@@ -233,7 +240,7 @@ add_server() {
     echo "$name|$ip|$username|$(encode_password "$password")|$port|$group|$additional_info" >> "$tmp_servers_file"
 
     echo
-    ui_ok "Server '$name' added ($username@$ip:$port)"
+    ui_ok "Server '$name' added ($username@$(format_host_port "$ip" "$port"))"
 
     log_event "SERVER_ADDED" "Server added: $name" "$name"
     STATS[vault_operations]=$(( STATS[vault_operations] + 1 ))
@@ -339,32 +346,15 @@ search_servers() {
             local selected_server="${found_servers[$selected_index]}"
             IFS='|' read -r name ip username password port group additional_info <<< "$selected_server"
             
-            ui_step "Connecting to $name ($username@$ip:$port)"
+            ui_step "Connecting to $name ($username@$(format_host_port "$ip" "$port"))"
             
             STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
             
             log_event "CONNECTION_ATTEMPT" "Connecting to $name from per-vault search" "$name"
             
-            if ! command -v sshpass >/dev/null 2>&1; then
-                _ssh_missing_sshpass "$port" "$username" "$ip"
-                STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-                log_event "CONNECTION_FAILED" "sshpass not available for $name" "$name"
-                return 1
-            fi
-            
-            if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
-                ui_ok "Session with '$name' closed"
-                STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
-                log_event "CONNECTION_SUCCESS" "Successfully connected to $name via per-vault search" "$name"
-            else
-                _ssh_failed "$name"
-                STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-                log_event "CONNECTION_FAILED" "SSH connection failed for $name via per-vault search" "$name"
-                return 1
-            fi
-            
+            run_ssh_session "$name" "$username" "$ip" "$port" "$password" || return 1
+
             # Exit script after SSH connection ends
-            :
             cleanup
             exit 0
         else
@@ -408,7 +398,7 @@ connect() {
     local selected_server="${servers[$selected_index]}"
     IFS='|' read -r name ip username password port group additional_info <<< "$selected_server"
 
-    ui_step "Connecting to $name ($username@$ip:$port)"
+    ui_step "Connecting to $name ($username@$(format_host_port "$ip" "$port"))"
 
     STATS[connections_attempted]=$((${STATS[connections_attempted]} + 1))
 
@@ -416,30 +406,14 @@ connect() {
 
     # Fail fast with a clear message if the port does not answer
     if ! secure_network_operation "test_connectivity" "$ip" "$port" "${CONFIG[CONNECTION_TIMEOUT]}"; then
-        ui_err "Cannot reach $ip:$port"
+        ui_err "Cannot reach $(format_host_port "$ip" "$port")"
         ui_hint "Check the network connection and that the port is open"
         STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
         log_event "CONNECTION_FAILED" "Network connectivity failed for $name" "$name"
         return 1
     fi
 
-    if ! command -v sshpass >/dev/null 2>&1; then
-        _ssh_missing_sshpass "$port" "$username" "$ip"
-        STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-        log_event "CONNECTION_FAILED" "sshpass not available for $name" "$name"
-        return 1
-    fi
-
-    if ssh_with_password "$username" "$ip" "$port" "$(decode_password "$password")"; then
-        ui_ok "Session with '$name' closed"
-        STATS[connections_successful]=$((${STATS[connections_successful]} + 1))
-        log_event "CONNECTION_SUCCESS" "Successfully connected to $name" "$name"
-    else
-        _ssh_failed "$name"
-        STATS[connections_failed]=$((${STATS[connections_failed]} + 1))
-        log_event "CONNECTION_FAILED" "SSH connection failed for $name" "$name"
-        return 1
-    fi
+    run_ssh_session "$name" "$username" "$ip" "$port" "$password" || return 1
 
     # Exit script after SSH connection ends
     cleanup
@@ -562,7 +536,7 @@ remove_server() {
     echo
     ui_warn "This permanently removes:"
     ui_kv "Name" "$selected_name" 8
-    ui_kv "Address" "$selected_user@$selected_ip:$selected_port" 8
+    ui_kv "Address" "$selected_user@$(format_host_port "$selected_ip" "$selected_port")" 8
     [[ -n "${selected_group}" ]] && ui_kv "Group" "$selected_group" 8
     echo
     ui_ask "Type the name to confirm"; read -r confirmation
@@ -681,29 +655,8 @@ modify_server() {
     new_name="${new_name:-$current_name}"
 
     while true; do
-        ui_label "IP address" "$current_ip"; read -r new_ip
-        new_ip="${new_ip:-$current_ip}"
-        
-        if [[ -z "$new_ip" ]]; then
-            ui_err "IP address cannot be empty"
-            continue
-        fi
-        if ! [[ "$new_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-            ui_err "Invalid IP address format (expected a.b.c.d)"
-            continue
-        fi
-        IFS='.' read -r -a ip_parts <<< "$new_ip"
-        local valid_ip=true
-        for part in "${ip_parts[@]}"; do
-            if [[ $part -gt 255 ]]; then
-                ui_err "Each IP part must be between 0 and 255"
-                valid_ip=false
-                break
-            fi
-        done
-        if [[ "$valid_ip" == "true" ]]; then
-            break
-        fi
+        ui_label "Address" "$current_ip"; read -r new_ip
+        new_ip=$(normalize_host_input "${new_ip:-$current_ip}") && break
     done
 
     ui_label "Username" "$current_user"; read -r new_username
