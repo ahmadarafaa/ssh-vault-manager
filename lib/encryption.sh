@@ -5,8 +5,8 @@
 # ENCRYPTION MODULE
 # ============================================================================
 #
-# Vault file format 3.1 (encrypt-then-MAC):
-#   SVM:3.1:<cipher>:<digest>:<timestamp>:<iterations>:hmac-sha256:<mac_salt>:<key_check>
+# Vault file format 3 (encrypt-then-MAC):
+#   SVM:3:<cipher>:<digest>:<timestamp>:<iterations>:hmac-sha256:<mac_salt>:<key_check>
 #   MAC:<hex HMAC-SHA256 of the header line (with its newline) + the ciphertext>
 #   <openssl enc output: "Salted__", salt, ciphertext>
 #
@@ -19,8 +19,8 @@
 # so cipher, digest and iterations cannot be changed either, and it is checked
 # before anything is decrypted.
 #
-# Older files (format 3.0 and before: "SVM:<ver>:<cipher>:<digest>:<time>[:<iter>]",
-# or no header at all) have no MAC. They still open, with a warning, and are
+# Older files have no MAC: format 2 ("SVM:<program version, e.g. 3.0>:<cipher>:
+# <digest>:<time>[:<iter>]") and format 1 (no header at all). They still open, with a warning, and are
 # rewritten in the current format on the next save. Once a vault in vaults/
 # has been stored or opened with a MAC, a marker file next to it makes svm
 # refuse the old format for it, so the MAC cannot be stripped off.
@@ -152,12 +152,11 @@ _svm_mac_salt() {
     openssl rand -hex 8
 }
 
-# Does a header format version carry a MAC? (3.1 and later)
+# Does a header's format field mean a MAC is required? Format 3 and later
+# are plain numbers; format 2 headers hold a program version with a dot
+# ("2.0", "3.0") and have no MAC.
 _svm_format_has_mac() {
-    local v="$1" major minor
-    [[ "$v" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
-    major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]}))
-    (( major > 3 || (major == 3 && minor >= 1) ))
+    [[ "$1" =~ ^[0-9]{1,4}$ ]] && (( 10#$1 >= 3 ))
 }
 
 # Marker path for a vault file in vaults/<name>/ (empty for any other file:

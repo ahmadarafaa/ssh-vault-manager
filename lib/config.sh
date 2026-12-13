@@ -24,9 +24,10 @@ SVM_VERSION=$(read_version_file)
 export SVM_VERSION
 
 # Vault file format written to the header of every vault (see encryption.sh).
-# Independent of the program version: it only changes when the file layout
-# does. 3.1 added the HMAC; files with an older (or no) format still open.
-SVM_VAULT_FORMAT="3.1"
+# A plain counter, independent of the program version: it only changes when
+# the file layout does. 1 = no header, 2 = header without MAC (labelled with
+# the program version, e.g. "3.0"), 3 = header + MAC. 1 and 2 still open.
+SVM_VAULT_FORMAT="3"
 
 # Default vault settings. A vault's .svm.conf can override them (see
 # load_config in vault.sh). Some keys are stored and validated but not yet

@@ -144,8 +144,8 @@ check "connection log: no CONNECTION_FAILED" bash -c '! grep -q CONNECTION_FAILE
 decrypt "$V1" "$WORK/v1.txt"
 stored=$(bash -c 'source "$1/lib/utils.sh"; IFS="|" read -r _ _ _ p _ < "$2"; decode_password "$p"' _ "$ROOT" "$WORK/v1.txt")
 check "password with | \$ space and backslash stored exactly" test "$stored" == "$SSH_PASS"
-check "vault file uses format 3.1 with a MAC line" bash -c \
-    'head -n1 "$1" | grep -q "^SVM:3.1:.*:hmac-sha256:" && sed -n 2p "$1" | grep -Eq "^MAC:[0-9a-f]{64}$"' _ "$V1"
+check "vault file uses format 3 with a MAC line" bash -c \
+    'head -n1 "$1" | grep -q "^SVM:3:.*:hmac-sha256:" && sed -n 2p "$1" | grep -Eq "^MAC:[0-9a-f]{64}$"' _ "$V1"
 
 # Wrong password stored for a server: a real connection failure (255).
 # "localhost." (trailing dot): the same host under another address, since
@@ -225,8 +225,8 @@ answers "$MASTER" 5 "" 2 newsrv 192.0.2.10 root 22 "" "" pw "" 5 "" q
 svm
 check "old vault opens and lists its server" has "old1"
 check "warned exactly once" test "$(count 'uses the old file format')" -eq 1
-check "upgraded to format 3.1 with a MAC" bash -c \
-    'head -n1 "$1" | grep -q "^SVM:3.1:" && sed -n 2p "$1" | grep -q "^MAC:"' _ "$LDIR/.vault.enc"
+check "upgraded to format 3 with a MAC" bash -c \
+    'head -n1 "$1" | grep -q "^SVM:3:" && sed -n 2p "$1" | grep -q "^MAC:"' _ "$LDIR/.vault.enc"
 check "marker written" test -f "$LDIR/.vault.authenticated"
 decrypt "$LDIR/.vault.enc" "$WORK/l.txt"
 check "both servers in the upgraded vault" bash -c 'grep -q "^old1|" "$1" && grep -q "^newsrv|" "$1"' _ "$WORK/l.txt"
