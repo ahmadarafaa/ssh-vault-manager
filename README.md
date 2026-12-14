@@ -29,7 +29,8 @@ SVM gives them one encrypted home:
   passphrase (or as plain text, if you insist and confirm).
 - **Google Drive sync**: keep encrypted copies of your vaults on Drive and use
   them on every machine you work from.
-- **Logs and statistics**: who connected where and when, plus security events.
+- **Logs and statistics**: which server you connected to and when, plus
+  security events.
 
 ## Installation
 
@@ -73,6 +74,13 @@ The installer and `svm-update` install the newest signed release tag and
 check its signature (see [Trusting the release key](docs/usage.md#trusting-the-release-key)).
 To update, run `svm-update`; to remove SVM, `svm-uninstall` (your vaults are
 kept unless you ask otherwise). See the [usage guide](docs/usage.md#updating).
+
+**Upgrading from 3.0.0 or earlier:** those versions don't include the release
+key, so `svm-update` refuses the first update. Run the install command above
+instead: it fetches the key, verifies the release and keeps your vaults.
+(`svm-update --insecure-skip-verify` also works, once.) Later updates are
+verified automatically. Upgrade every machine that syncs with Google Drive:
+3.0.0 can't open vaults saved by newer versions.
 
 ## Quick Start
 
@@ -119,9 +127,16 @@ configuration and the data directory.
   Google Drive. Google sees vault names and file sizes, never your servers.
   The Google login is stored encrypted, with a random key that is itself
   protected by your master passphrase (PBKDF2), and a file from Drive is
-  only used after it opens with your master passphrase.
-- **Hardening**: core dumps are disabled, shell history is off, files are
-  created private (`umask 077`), and security events are logged without secrets.
+  only used after it opens with your master passphrase and passes the
+  tamper check.
+- **Addresses**: checked before use (IPv4, IPv6 or hostname). A value
+  starting with `-` is refused, so it can't be passed to ssh as an option.
+- **Logs**: they record server names only (no addresses, usernames or
+  secrets) and are trimmed at startup, by default to 90 days and 1000 lines.
+- **Signed releases**: the installer and `svm-update` only install release
+  tags signed by the maintainer's key.
+- **Hardening**: core dumps are disabled, shell history is off, and files are
+  created private (`umask 077`).
 
 Found a security problem? Please report it privately to the maintainer
 rather than in a public issue.
