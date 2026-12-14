@@ -5,3 +5,4 @@
 #   <email> namespaces="git" ssh-ed25519 AAAA... comment
 #
 # See "Trusting the release key" in docs/usage.md.
+svm-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxR9pIsw0YVvpvzJv4WyFuAWqB4aj83+QL8xzbBt9qs svm-release
