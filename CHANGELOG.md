@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [4.0.0] - 2026-12-14
 ### Added
 - `tests/run.sh`: integration tests that drive svm against a temporary home and a throwaway OpenSSH server in Docker (127.0.0.1:2222, password login): vaults, servers, connections, tampered and old-format vaults, addresses, log rotation and signed updates.
 - `SVM_SSH_CONFIG`: an ssh config file for svm's connections (`ssh -F`), used instead of `~/.ssh/config`.
