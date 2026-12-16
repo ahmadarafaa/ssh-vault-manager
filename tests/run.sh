@@ -419,6 +419,8 @@ case "${args[0]}" in
         [[ -f "$src" ]] || exit 3
         mkdir -p "$(dirname "$dst")" && cp -- "$src" "$dst" ;;
     purge)   rm -rf -- "$(map "${args[1]}")" ;;
+    deletefile) f=$(map "${args[1]}"); [[ -f "$f" ]] || exit 3; rm -f -- "$f" ;;
+    rmdir)   rmdir -- "$(map "${args[1]}")" ;;
     *)       echo "rclone stub: unsupported: ${args[*]}" >&2; exit 1 ;;
 esac
 STUB_EOF
@@ -479,6 +481,23 @@ check "two syncs in one session: both ran" test "$(count "Sync with Google Drive
 check "  the first shows the old-format hint" has "A Drive copy in the old format"
 check "  the second, with nothing refused, does not" bash -c \
     '[[ "${1##*Sync with Google Drive}" != *"A Drive copy in the old format"* ]]' _ "$OUT"
+
+# "Keep both" for a conflict whose Drive copy is refused. The choice is only
+# offered on a terminal, so _sync_pull_as is called directly (svm.sh sourced)
+drive_prod_md5=$(md5sum < "$STUB/drive/svm/vaults/prod/.vault.enc" | cut -d' ' -f1)
+OUT=$(env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb NO_COLOR=1 \
+    SVM_HOME="$T_SVM" SVM_RCLONE="$STUB_RCLONE" bash -c '
+    source "$1/svm.sh"; set +e; trap - EXIT; IFS=$'"' \t\n'"'
+    master_passphrase="$2"; passphrase="$2"
+    _sync_load_conf && _sync_unlock && _sync_list_remote || { echo SETUP_FAILED; exit 1; }
+    _sync_pull_as prod prod-drive-test >/dev/null 2>&1
+    echo "RC=$?"; echo "MSG=$SYNC_MSG"' _ "$ROOT" "$MASTER" 2>&1)
+check "keep both, Drive copy refused: fails with the reason" bash -c \
+    'grep -qx "RC=1" <<< "$1" && grep -q "^MSG=the Drive copy is in the old format.*was removed$" <<< "$1"' _ "$OUT"
+check "  no new-name copy left on Drive" test ! -e "$STUB/drive/svm/vaults/prod-drive-test"
+check "  original Drive copy untouched" \
+    test "$(md5sum < "$STUB/drive/svm/vaults/prod/.vault.enc" | cut -d' ' -f1)" = "$drive_prod_md5"
+check "  no local vault created" test ! -e "$T_SVM/vaults/prod-drive-test"
 
 STUB_RCLONE=""
 T_HOME="$M1_HOME" T_SVM="$M1_SVM"

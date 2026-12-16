@@ -909,16 +909,27 @@ sync_current_vault() {
 }
 
 # Download Drive's copy of a vault into a new local vault <copy>, which is
-# synced from then on
+# synced from then on. If the download is refused, the copy made on Drive
+# for it is removed again (never the original).
 _sync_pull_as() {
     local name="$1" copy="$2" dir="$vaults_dir/$2"
     [[ -e "$dir" ]] && { SYNC_MSG="vault '$copy' already exists"; return 1; }
+    [[ -n "${SYNC_REMOTE[$copy]:-}" ]] && { SYNC_MSG="vault '$copy' already exists on Drive"; return 1; }
     # _sync_pull downloads a vault under its own name, so copy it to the new
     # name on Drive first
     if ! _sync_rclone copyto "$(_sync_path "vaults/$name/$SYNC_FILE")" "$(_sync_path "vaults/$copy/$SYNC_FILE")" 2>/dev/null; then
         SYNC_MSG="could not copy on Drive"; return 1
     fi
-    _sync_pull "$copy" || return 1
+    if ! _sync_pull "$copy"; then
+        # Only the file made above, then its folder if that left it empty
+        if _sync_rclone deletefile "$(_sync_path "vaults/$copy/$SYNC_FILE")" 2>/dev/null; then
+            _sync_rclone rmdir "$(_sync_path "vaults/$copy")" 2>/dev/null || true
+            SYNC_MSG="$SYNC_MSG; the copy '$copy' made on Drive for it was removed"
+        else
+            SYNC_MSG="$SYNC_MSG; the copy '$copy' made on Drive for it could not be removed"
+        fi
+        return 1
+    fi
     SYNC_BASE[$copy]=$(_sync_local_md5 "$copy"); SYNC_TIME[$copy]=$(date +%s)
     if [[ "${SYNC[vaults]}" != "all" ]]; then
         SYNC[vaults]+=" $copy"; _sync_save_conf
