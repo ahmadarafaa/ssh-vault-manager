@@ -86,6 +86,30 @@ decrypt() {  # <vault file> <output file>
         decrypt_vault "$2" "$3" >/dev/null 2>&1' _ "$ROOT" "$1" "$2" "$MASTER"
 }
 
+# Encrypt a file with the master passphrase, using SVM's own code
+encrypt() {  # <plain file> <vault file>
+    env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin SVM_HOME="$T_SVM" \
+        bash -c '
+        SCRIPT_DIR="$1"
+        for m in config ui security utils encryption; do source "$1/lib/$m.sh"; done
+        trap - EXIT
+        master_passphrase="$4"; passphrase="$4"
+        encrypt_vault "$2" "$3" >/dev/null 2>&1' _ "$ROOT" "$1" "$2" "$MASTER"
+}
+
+# The downgrade attack on a format 3 file: drop the MAC line, rewrite the
+# header as format 2 with the same cipher, digest and iterations, and flip
+# the lowest bit of byte <n> of the first ciphertext block, which flips the
+# same bit of byte <n> of the second plaintext block (CBC).
+downgrade() {  # <format 3 vault> <output> <n>
+    local cipher digest ts iter hdr
+    IFS=: read -r _ _ cipher digest ts iter _ < "$1"
+    hdr="SVM:3.0:$cipher:$digest:$ts:$iter"
+    { printf '%s\n' "$hdr"; tail -n +3 -- "$1"; } > "$2"
+    chmod 600 "$2"
+    flip_byte "$2" $(( ${#hdr} + 1 + 16 + $3 ))    # after header, "Salted__" and salt
+}
+
 # Flip the lowest bit of one byte of a file
 flip_byte() {  # <file> <offset>
     local b
@@ -207,6 +231,32 @@ cp -p "$WORK/v1.good" "$V1"
 answers "$MASTER" 9 "" q
 svm
 check "restored vault opens again" has "decrypted and verified"
+
+# ----------------------------------------------------------------------------
+section "Downgrade attack: MAC stripped, header rewritten as format 2, bits flipped"
+# The server name is 16 bytes, so the address "10.0.0.1" is bytes 1-8 of the
+# second plaintext block: flipping the lowest bit of byte 8 makes it
+# "10.0.0.0" (the first block, the name, comes out garbled).
+DG="$WORK/downgrade"
+mkdir -m 700 "$DG"
+printf 'prod-web-server1|10.0.0.1|admin|b64:%s|22||\n' "$(printf 'prodpw' | base64 -w0)" > "$DG/plain.txt"
+encrypt "$DG/plain.txt" "$DG/genuine.enc"
+downgrade "$DG/genuine.enc" "$DG/downgraded.enc" 8
+check "the downgraded file decrypts with plain openssl to the modified record" bash -c '
+    IFS=: read -r _ _ c d _ i < "$1"
+    tail -n +2 -- "$1" | openssl enc -d "-$c" -pbkdf2 -iter "$i" -md "$d" -pass fd:3 3< <(printf "%s" "$2") 2>/dev/null |
+        grep -q "|10.0.0.0|admin|"' _ "$DG/downgraded.enc" "$MASTER"
+dg_status=$(env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin SVM_HOME="$T_SVM" bash -c '
+    SCRIPT_DIR="$1"
+    for m in config ui security utils encryption; do source "$1/lib/$m.sh"; done
+    trap - EXIT
+    master_passphrase="$4"; passphrase="$4"
+    decrypt_vault "$2" "$3" >/dev/null 2>&1; echo "rc=$? status=$SVM_DECRYPT_STATUS"' \
+    _ "$ROOT" "$DG/downgraded.enc" "$DG/out.txt" "$MASTER")
+OUT="decrypt_vault: $dg_status; output: $(cat "$DG/out.txt" 2>/dev/null)"
+check "decrypt_vault refuses the downgraded file (no marker anywhere)" \
+    bash -c '[[ "$1" != "rc=0 "* && "$1" != *status=legacy* ]]' _ "$dg_status"
+check "nothing decrypted from it" test ! -s "$DG/out.txt"
 
 # ----------------------------------------------------------------------------
 section "Old v3.0 vault (no MAC): opens, warns, upgraded on save"
