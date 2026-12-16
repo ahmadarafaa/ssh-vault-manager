@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `svm --import-legacy <file> <vault name>`: import an old-format vault file you trust. Its servers are listed first so you can check them; only after you type `yes` is it imported and stored with an HMAC straight away. Sync never does this.
 
+### Fixed
+- Sync, "keep both" for a conflict: if the Drive copy could not be used (modified, old format, or another passphrase), the copy SVM had just made under the new name stayed on Drive. It is now removed again, and the result line says so.
+
 ## [4.0.0] - 2026-12-14
 ### Added
 - `tests/run.sh`: integration tests that drive svm against a temporary home and a throwaway OpenSSH server in Docker (127.0.0.1:2222, password login): vaults, servers, connections, tampered and old-format vaults, addresses, log rotation and signed updates.

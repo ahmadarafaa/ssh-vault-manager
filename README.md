@@ -111,6 +111,11 @@ configuration and the data directory.
   with its own PBKDF2-derived key) over its header and ciphertext. It is
   checked before anything is decrypted, so a vault changed on disk or on
   Google Drive is refused instead of silently connecting you somewhere else.
+  Vaults in the old format (SVM 3.0 and earlier, no HMAC) open only if they
+  were already on this machine, and are upgraded on the next save; old-format
+  files from Drive or an import are refused (`svm --import-legacy` brings in
+  one you trust). The HMAC proves a vault is genuine, not that it is the
+  newest copy: see [Security notes](docs/usage.md#security-notes-what-the-integrity-check-does-and-does-not-cover).
 - **Master passphrase**: checked against a PBKDF2-protected verifier. No fast
   hash of it is stored. svm quits after 3 wrong tries, and after 5 failed
   attempts in total (restarts included) it locks you out for 5 minutes.
