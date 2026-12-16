@@ -466,6 +466,20 @@ svm
 check "the local genuine old vault still opens, unchanged, with the warning" bash -c \
     'grep -q "10.0.0.1" <<< "$1" && ! grep -q "10.0.0.0" <<< "$1" && grep -q "old file format" <<< "$1"' _ "$OUT"
 
+# Two syncs in one session from the menu: the first refuses the Drive
+# copies, the second (only vault "solo", new here) refuses nothing, so it
+# must not repeat the old-format hint
+mkdir -m 700 "$T_SVM/vaults/solo"
+printf 'solo1|192.0.2.50|root|b64:%s|22||\n' "$(printf 'solopw' | base64 -w0)" > "$WORK/solo.txt"
+encrypt "$WORK/solo.txt" "$T_SVM/vaults/solo/.vault.enc"
+echo solo > "$T_SVM/.current_vault"
+answers "$MASTER" y 1 "" 2 "" q
+svm
+check "two syncs in one session: both ran" test "$(count "Sync with Google Drive")" -ge 2
+check "  the first shows the old-format hint" has "A Drive copy in the old format"
+check "  the second, with nothing refused, does not" bash -c \
+    '[[ "${1##*Sync with Google Drive}" != *"A Drive copy in the old format"* ]]' _ "$OUT"
+
 STUB_RCLONE=""
 T_HOME="$M1_HOME" T_SVM="$M1_SVM"
 

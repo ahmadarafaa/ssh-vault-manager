@@ -65,7 +65,7 @@ fi
 
 SYNC_KEY=""             # rclone config key, while unlocked (wiped on exit)
 SYNC_MSG=""             # reason of the last failed pull/push
-SYNC_LEGACY_REFUSED=false  # a Drive copy in the old format was refused
+SYNC_LEGACY_REFUSED=false  # a Drive copy in the old format was refused (reset by sync_run)
 SYNC_LOG=""             # rclone log of the running step, on a terminal only
 SYNC_SPIN_PID=""        # spinner process (killed by cleanup too)
 SYNC_CHOICE=""          # answer of _sync_ask_conflict / _sync_ask_removed
@@ -686,6 +686,7 @@ _sync_keep_both() {
 # Returns 1 if anything failed or a conflict was skipped.
 sync_run() {
     local only="${1:-}"
+    SYNC_LEGACY_REFUSED=false   # this run's refusals only (the menu can sync again)
     _sync_ready || return 1
     if [[ -n "$only" ]] && ! _sync_in_scope "$only"; then
         ui_err "Vault '$only' is not set to sync"
