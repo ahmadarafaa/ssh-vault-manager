@@ -172,10 +172,11 @@ To upgrade an old vault, use one of these:
   svm --import-legacy ~/old-vault.enc prod
   ```
 
-  SVM warns you, asks you to type `yes`, and asks for the file's password
-  (Enter for the master passphrase). It then stores the vault as `prod` with
-  an HMAC and lists its servers. Check their addresses and users: SVM cannot
-  tell whether an old file was changed. Sync never does this for you.
+  SVM warns you and asks for the file's password (Enter for the master
+  passphrase). It then lists the servers in the file, before importing
+  anything. Check their addresses and users: SVM cannot tell whether an old
+  file was changed. Type `yes` to store it as vault `prod` with an HMAC;
+  any other answer imports nothing. Sync never does this for you.
 
 ### Rollback: genuine is not the same as newest
 

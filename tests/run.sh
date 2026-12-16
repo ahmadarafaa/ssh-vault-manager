@@ -327,11 +327,47 @@ check "security log: CRITICAL VAULT_LEGACY_REFUSED for the import file" \
 
 # ----------------------------------------------------------------------------
 section "svm --import-legacy: old-format file imported on purpose, stored with a MAC"
-answers "$MASTER" no
+# Answers: master passphrase, file password (Enter: the master passphrase),
+# then the confirmation, which comes after the server table
+answers "$MASTER" "" no
 svm --import-legacy "$WORK/legacy.enc" restored
 check "not confirmed: cancelled, exit 1, nothing created" \
     bash -c 'test "$1" -eq 1 && test ! -e "$2"' _ "$RC" "$T_SVM/vaults/restored"
-answers "$MASTER" yes ""
+check "the server table is shown before the confirmation prompt" bash -c \
+    'before="${1%%"$2"*}"; [[ "$before" != "$1" && "$before" == *old1* && "$before" == *10.9.9.9* ]]' _ "$OUT" "Type 'yes'"
+check "asked for 'yes' only once" test "$(count "Type 'yes'")" -eq 1
+
+# Inside one shell (svm.sh sourced, not run), because svm's exit cleanup
+# would wipe any temp file anyway: what the function itself leaves behind
+legacy_import_inproc() {  # <file> <vault name>; answers from $INPUT
+    OUT=$(env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb NO_COLOR=1 \
+        SVM_HOME="$T_SVM" SVM_LAUNCH_DIR="$WORK" bash -c '
+        source "$1/svm.sh"; set +e; trap - EXIT; IFS=$'"' \t\n'"'
+        master_passphrase="$4"; passphrase="$4"
+        import_legacy_vault "$2" "$3" >/dev/null 2>&1
+        echo "RC=$?"
+        echo "LEFT_TEMP=$(find "${SVM_TEMP_DIR:-/nonexistent}" -name "*import-legacy*" 2>/dev/null | wc -l)"
+        [[ "$passphrase" == "$master_passphrase" ]] && echo PASS_RESET=yes || echo PASS_RESET=no
+        rm -rf -- "${SVM_TEMP_DIR:-/nonexistent}"' _ "$ROOT" "$1" "$2" "$MASTER" <<< "$INPUT" 2>&1)
+}
+# An old-format file with its own password, so $passphrase would hold it
+{
+    printf 'SVM:3.0:aes-256-cbc:sha512:1764000000:1000\n'
+    openssl enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha512 -salt -in "$WORK/legacy.txt" \
+        -pass fd:3 3< <(printf '%s' "file pass")
+} > "$WORK/legacy-own.enc"
+answers "file pass" no
+legacy_import_inproc "$WORK/legacy-own.enc" restored
+check "not confirmed (file password given): no temp file left, \$passphrase reset" bash -c \
+    'grep -qx "RC=1" <<< "$1" && grep -qx "LEFT_TEMP=0" <<< "$1" && grep -qx "PASS_RESET=yes" <<< "$1"' _ "$OUT"
+check "  no vault created" test ! -e "$T_SVM/vaults/restored"
+answers "wrong password"
+legacy_import_inproc "$WORK/legacy.enc" restored
+check "wrong password: fails, no temp file left, \$passphrase reset" bash -c \
+    'grep -qx "RC=1" <<< "$1" && grep -qx "LEFT_TEMP=0" <<< "$1" && grep -qx "PASS_RESET=yes" <<< "$1"' _ "$OUT"
+check "  no vault created" test ! -e "$T_SVM/vaults/restored"
+
+answers "$MASTER" "" yes
 svm --import-legacy "$WORK/legacy.enc" restored
 RV="$T_SVM/vaults/restored/.vault.enc"
 check "confirmed: exit 0" test "$RC" -eq 0

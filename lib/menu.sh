@@ -464,11 +464,25 @@ import_vault() {
 # svm --import-legacy <file> <new vault name>: import a vault file in the
 # old format (no MAC). svm refuses such files from anywhere but this
 # machine's own old vaults, because a format 3 file with its MAC stripped
-# looks just like one. Only on request and after a typed confirmation; the
-# result is stored in the current format (with a MAC) straight away.
+# looks just like one. Only on request: the file is decrypted to a temp file
+# and its servers are shown first; only after a typed "yes" is the vault
+# created, stored in the current format (with a MAC) straight away.
+# This wrapper does the cleanup for every return path of _import_legacy_vault:
+# the decrypted temp file is wiped, and $passphrase is set back to the master
+# passphrase so the file's password never stays in it.
 import_legacy_vault() {
+    local temp_file="" rc=0          # temp_file is set by _import_legacy_vault
+    _import_legacy_vault "$@" || rc=$?
+    if [[ -n "$temp_file" && -e "$temp_file" ]]; then
+        shred -zfu -- "$temp_file" 2>/dev/null || rm -f -- "$temp_file"
+    fi
+    passphrase="$master_passphrase"
+    return "$rc"
+}
+
+_import_legacy_vault() {
     local import_file="$1" vault_name="$2"
-    local confirm import_pass temp_file vault_dir vault_file label line i=0
+    local confirm import_pass vault_dir vault_file label line i=0
     local -a rows=()
     ui_section "Import a vault in the old format"
     if [[ -z "$import_file" || -z "$vault_name" ]]; then
@@ -506,13 +520,7 @@ import_legacy_vault() {
     ui_info "     svm cannot tell whether it was changed after it was written: anyone who"
     ui_info "     could write to it (the copy on Google Drive, for example) could have"
     ui_info "     changed a server's address or user without knowing the passphrase."
-    ui_info "     Import it only if you know where this copy comes from, and check the"
-    ui_info "     servers shown after the import."
-    ui_ask "Type 'yes' to import it"; read -r confirm
-    if [[ "$confirm" != "yes" ]]; then
-        ui_info "Import cancelled."
-        return 1
-    fi
+    ui_info "     Its servers are shown before anything is imported."
     ui_ask "File password (Enter for the master passphrase)"; read -rs import_pass; echo
 
     temp_file=$(create_svm_temp_file 'import-legacy') || return 1
@@ -520,40 +528,44 @@ import_legacy_vault() {
     import_pass=""
     if ! decrypt_vault "$import_file" "$temp_file" "import file $label" --allow-legacy; then
         [[ "$SVM_DECRYPT_STATUS" == modified ]] || ui_err "Cannot decrypt $label. Check the password."
-        shred -zfu "$temp_file" 2>/dev/null
         return 1
     fi
+    passphrase="$master_passphrase"
     if ! validate_vault_format "$temp_file"; then
         ui_err "Invalid vault format in the decrypted file. Nothing was imported."
-        shred -zfu "$temp_file" 2>/dev/null
         return 1
     fi
 
-    # Store it in the current format right away
-    vault_file="$vault_dir/${CONFIG[VAULT_NAME]}"
-    passphrase="$master_passphrase"
-    if ! mkdir -m 700 -- "$vault_dir" || ! encrypt_vault "$temp_file" "$vault_file"; then
-        rm -f -- "$vault_file"; rmdir -- "$vault_dir" 2>/dev/null
-        ui_err "Failed to store the imported vault. Nothing was imported."
-        shred -zfu "$temp_file" 2>/dev/null
-        return 1
-    fi
-    echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
-    echo "$vault_name" > "$base_vault_dir/.current_vault"
-    log_security_event "VAULT_LEGACY_IMPORTED" "Old-format file imported on request as vault '$vault_name' and stored with a MAC" "WARNING"
-
-    ui_ok "Imported as vault '$vault_name' and stored in the current format (with integrity check)"
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -z "$line" || "$line" =~ ^# ]] && continue
         i=$((i + 1))
         rows+=("$(server_table_row "$i" "$line")")
     done < "$temp_file"
-    shred -zfu "$temp_file" 2>/dev/null || rm -f -- "$temp_file"
+    echo
     if (( ${#rows[@]} > 0 )); then
-        echo
-        ui_info "Check that these addresses and users are the ones you expect:"
+        ui_info "Servers in this file. Check that the addresses and users are the ones you expect:"
         ui_table "$(ui_row "#" "NAME" "ADDRESS" "USER" "GROUP" "INFO")" "${rows[@]}"
+    else
+        ui_info "This file has no servers."
     fi
+    echo
+    ui_ask "Type 'yes' to import it as vault '$vault_name'"; read -r confirm
+    if [[ "$confirm" != "yes" ]]; then
+        ui_info "Import cancelled. Nothing was imported."
+        return 1
+    fi
+
+    # Store it in the current format right away
+    vault_file="$vault_dir/${CONFIG[VAULT_NAME]}"
+    if ! mkdir -m 700 -- "$vault_dir" || ! encrypt_vault "$temp_file" "$vault_file"; then
+        rm -f -- "$vault_file"; rmdir -- "$vault_dir" 2>/dev/null
+        ui_err "Failed to store the imported vault. Nothing was imported."
+        return 1
+    fi
+    echo "$vault_name|$(date '+%Y-%m-%d %H:%M:%S')|$(whoami)" >> "$base_vault_dir/.vault_registry"
+    echo "$vault_name" > "$base_vault_dir/.current_vault"
+    log_security_event "VAULT_LEGACY_IMPORTED" "Old-format file imported on request as vault '$vault_name' and stored with a MAC" "WARNING"
+    ui_ok "Imported as vault '$vault_name' and stored in the current format (with integrity check)"
     return 0
 }
 

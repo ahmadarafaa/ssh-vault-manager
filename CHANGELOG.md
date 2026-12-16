@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If a machine synced from Google Drive with 4.0.0 and showed the old-format warning for a vault, that copy may have been tampered with, and this version trusts it because it is already in `vaults/`. Check that vault's servers (addresses and users), or delete it and get it again from a machine that already had it. At its first start this version names the old-format vaults it found and repeats this advice once.
 
 ### Added
-- `svm --import-legacy <file> <vault name>`: import an old-format vault file you trust, after a typed confirmation. It is stored with an HMAC straight away, and its servers are listed so you can check them. Sync never does this.
+- `svm --import-legacy <file> <vault name>`: import an old-format vault file you trust. Its servers are listed first so you can check them; only after you type `yes` is it imported and stored with an HMAC straight away. Sync never does this.
 
 ## [4.0.0] - 2026-12-14
 ### Added
