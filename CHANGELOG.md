@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [4.1.0] - 2026-12-16
 ### Security
 - Old-format vaults (no HMAC) are no longer accepted from outside this machine. Anyone who could write to a vault file, such as the Google Drive copy, could remove the HMAC line, rewrite the header in the old format with the same settings, and flip ciphertext bits to change a server's address or user. On a machine with no `.vault.authenticated` marker for that vault (a new install, or a vault it had never opened), sync downloaded the file with only a warning. Now SVM refuses old-format files from Drive downloads and imports, and any it finds in `vaults/` that this machine did not already have, without decrypting them. It logs `VAULT_LEGACY_REFUSED` as `CRITICAL` and leaves the local vault unchanged.
 - Upgrading from 3.x still works. The first time this version starts, it records the SHA-256 of every old-format vault already in `vaults/` in `.legacy_vaults`, and writes the marker for every vault that has an HMAC. Exactly those files still open with the warning and are upgraded on the next save.
