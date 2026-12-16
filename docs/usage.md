@@ -150,6 +150,16 @@ old-format file from anywhere else is refused and logged as `CRITICAL`:
 - an import (`v`, then `4`);
 - a file copied or restored into `vaults/` later.
 
+**If you synced with SVM 4.0.0.** SVM 4.0.0 downloaded old-format Drive
+copies with only a warning, and this version trusts every old-format vault
+it finds in `vaults/` when it first starts. So if a machine synced from
+Google Drive on 4.0.0 and showed the old-format warning for a vault
+("... uses the old file format, which has no tamper protection"), that copy
+could have been changed. Check that vault's servers (addresses and users),
+or delete the vault and get it again from a machine that already had it.
+SVM shows this advice once, at its first start, when it finds old-format
+vaults.
+
 To upgrade an old vault, use one of these:
 
 - **On a machine that already has it**: open the vault and save it once

@@ -226,14 +226,16 @@ _svm_legacy_allowed() {
 # old-format file in vaults/ is not trusted, whoever put it there.
 svm_record_legacy_vaults() {
     [[ -e "$SVM_LEGACY_LIST" ]] && return 0
-    local f h tmp n=0
+    local f h tmp n=0 names=""
     tmp=$(mktemp "$base_vault_dir/.legacy_vaults.XXXXXXXXXX") || return 1
     for f in "$vaults_dir"/*/"${CONFIG[VAULT_NAME]}"; do
         [[ -f "$f" ]] || continue
         if _svm_header_has_mac "$f"; then
             _svm_mark_authenticated "$f"
         elif [[ ! -f "$(_svm_vault_marker "$f")" ]] && h=$(_svm_sha256 "$f"); then
-            printf '%s %s\n' "$h" "$(basename -- "$(dirname -- "$f")")" >> "$tmp"
+            f=$(basename -- "$(dirname -- "$f")")
+            printf '%s %s\n' "$h" "$f" >> "$tmp"
+            names+="${names:+, }$f"
             n=$((n + 1))
         fi
     done
@@ -243,6 +245,13 @@ svm_record_legacy_vaults() {
     fi
     if (( n > 0 )); then
         log_security_event "LEGACY_VAULTS_RECORDED" "$n vault(s) in the old format recorded; they open until they are upgraded" "INFO"
+        # Shown once. SVM 4.0.0 downloaded old-format Drive copies with only
+        # a warning, so one of these could be a tampered copy.
+        ui_warn "Vaults in the old format, without integrity check, found on this machine: $names"
+        ui_info "     They still open, and are upgraded the next time they are saved."
+        ui_info "     If this machine synced with Google Drive using SVM 4.0.0 and showed the"
+        ui_info "     old-format warning for one of them, check that vault's servers (addresses"
+        ui_info "     and users), or delete it and get it again from a machine that already had it."
     fi
     return 0
 }

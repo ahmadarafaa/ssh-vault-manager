@@ -278,6 +278,8 @@ echo legacy > "$T_SVM/.current_vault"
 answers "$MASTER" 5 "" 2 newsrv 192.0.2.10 root 22 "" "" pw "" 5 "" q
 svm
 check "old vault opens and lists its server" has "old1"
+check "first start: one-time notice names the old vault and the 4.0.0 advice" bash -c \
+    'grep -q "found on this machine: legacy" <<< "$1" && grep -q "synced with Google Drive using SVM 4.0.0" <<< "$1"' _ "$OUT"
 check "warned exactly once" test "$(count 'uses the old file format')" -eq 1
 check "upgraded to format 3 with a MAC" bash -c \
     'head -n1 "$1" | grep -q "^SVM:3:" && sed -n 2p "$1" | grep -q "^MAC:"' _ "$LDIR/.vault.enc"
@@ -288,6 +290,7 @@ answers "$MASTER" 5 "" q
 svm
 check "recorded at the first start as one of this machine's old vaults" grep -q " legacy$" "$T_SVM/.legacy_vaults"
 check "no warning after the upgrade" has_not "old file format"
+check "the first-start notice is not shown again" has_not "synced with Google Drive using SVM 4.0.0"
 cp -p "$WORK/legacy.enc" "$LDIR/.vault.enc"
 answers "$MASTER" 9 "" q
 svm
