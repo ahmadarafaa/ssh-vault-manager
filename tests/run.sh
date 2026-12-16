@@ -67,10 +67,11 @@ count()   { grep -cF -- "$1" <<< "$OUT"; }
 # Run svm with a clean environment. Answers to its prompts come from the
 # arguments of `answers` (one per line), stored in $INPUT.
 INPUT=""
+STUB_RCLONE=""     # set for the sync tests: a stand-in for rclone
 answers() { INPUT=$(printf '%s\n' "$@"); }
 svm() {
     OUT=$(env -i HOME="$T_HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
-        NO_COLOR=1 SVM_HOME="$T_SVM" SVM_SSH_CONFIG="$WORK/ssh_config" \
+        NO_COLOR=1 SVM_HOME="$T_SVM" SVM_SSH_CONFIG="$WORK/ssh_config" SVM_RCLONE="$STUB_RCLONE" \
         timeout 180 bash "$ROOT/svm.sh" "$@" <<< "$INPUT" 2>&1)
     RC=$?
 }
@@ -260,6 +261,9 @@ check "nothing decrypted from it" test ! -s "$DG/out.txt"
 
 # ----------------------------------------------------------------------------
 section "Old v3.0 vault (no MAC): opens, warns, upgraded on save"
+# As if this data directory came from a v3 install: the first start of this
+# version records the old-format vaults it finds (.legacy_vaults)
+rm -f "$T_SVM/.legacy_vaults"
 LDIR="$T_SVM/vaults/legacy"
 mkdir -m 700 "$LDIR"
 printf 'old1|10.9.9.9|root|b64:%s|22||\n' "$(printf 'oldpw' | base64 -w0)" > "$WORK/legacy.txt"
@@ -282,11 +286,149 @@ decrypt "$LDIR/.vault.enc" "$WORK/l.txt"
 check "both servers in the upgraded vault" bash -c 'grep -q "^old1|" "$1" && grep -q "^newsrv|" "$1"' _ "$WORK/l.txt"
 answers "$MASTER" 5 "" q
 svm
+check "recorded at the first start as one of this machine's old vaults" grep -q " legacy$" "$T_SVM/.legacy_vaults"
 check "no warning after the upgrade" has_not "old file format"
 cp -p "$WORK/legacy.enc" "$LDIR/.vault.enc"
 answers "$MASTER" 9 "" q
 svm
 check "putting the old (MAC-less) copy back is refused" has "already been upgraded"
+
+# An old-format file put into vaults/ after the first start (copied by hand,
+# restored, written by another tool) is not trusted
+printf 'drop1|10.8.8.8|root|b64:%s|22||\n' "$(printf 'droppw' | base64 -w0)" > "$WORK/drop.txt"
+mkdir -m 700 "$T_SVM/vaults/dropped"
+{
+    printf 'SVM:3.0:aes-256-cbc:sha512:1764000000:1000\n'
+    openssl enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha512 -salt -in "$WORK/drop.txt" \
+        -pass fd:3 3< <(printf '%s' "$MASTER")
+} > "$T_SVM/vaults/dropped/.vault.enc"
+chmod 600 "$T_SVM/vaults/dropped/.vault.enc"
+echo dropped > "$T_SVM/.current_vault"
+answers "$MASTER" 5 "" q
+svm
+check "old-format file added to vaults/ later: refused" has "not a vault this machine already had"
+check "  and not decrypted" has_not "drop1"
+check "  security log: CRITICAL VAULT_LEGACY_REFUSED" \
+    grep -q "\[CRITICAL\].*\[VAULT_LEGACY_REFUSED\] vault 'dropped'" "$T_SVM/logs/.security.log"
+rm -rf "$T_SVM/vaults/dropped"
+echo t1 > "$T_SVM/.current_vault"
+
+# ----------------------------------------------------------------------------
+section "Downgraded file via import: refused"
+answers "$MASTER" v 4 1 "$DG/downgraded.enc" imp "$MASTER" q
+svm
+check "import refused with the reason" bash -c 'grep -q "old file format" <<< "$1" && grep -q "Nothing was imported" <<< "$1"' _ "$OUT"
+check "no vault created" test ! -e "$T_SVM/vaults/imp"
+check "security log: CRITICAL VAULT_LEGACY_REFUSED for the import file" \
+    grep -q '\[CRITICAL\].*\[VAULT_LEGACY_REFUSED\] import file' "$T_SVM/logs/.security.log"
+
+# ----------------------------------------------------------------------------
+section "svm --import-legacy: old-format file imported on purpose, stored with a MAC"
+answers "$MASTER" no
+svm --import-legacy "$WORK/legacy.enc" restored
+check "not confirmed: cancelled, exit 1, nothing created" \
+    bash -c 'test "$1" -eq 1 && test ! -e "$2"' _ "$RC" "$T_SVM/vaults/restored"
+answers "$MASTER" yes ""
+svm --import-legacy "$WORK/legacy.enc" restored
+RV="$T_SVM/vaults/restored/.vault.enc"
+check "confirmed: exit 0" test "$RC" -eq 0
+check "warned that the file has no integrity check" has "no integrity check"
+check "its servers are shown for checking" bash -c 'grep -q "old1" <<< "$1" && grep -q "10.9.9.9" <<< "$1"' _ "$OUT"
+check "stored in format 3 with a MAC, marker written" bash -c \
+    'head -n1 "$1" | grep -q "^SVM:3:" && sed -n 2p "$1" | grep -Eq "^MAC:[0-9a-f]{64}$" && test -f "${1%/*}/.vault.authenticated"' _ "$RV"
+decrypt "$RV" "$WORK/r.txt"
+check "content kept" grep -q '^old1|10.9.9.9|root|' "$WORK/r.txt"
+check "security log: VAULT_LEGACY_IMPORTED" grep -q '\[VAULT_LEGACY_IMPORTED\]' "$T_SVM/logs/.security.log"
+answers "$MASTER"
+svm --import-legacy "$RV" again
+check "a file that has a MAC is sent to the normal import" has "Import it the normal way"
+echo t1 > "$T_SVM/.current_vault"
+
+# ----------------------------------------------------------------------------
+section "Downgraded Drive copy, sync on a machine with no marker (stub rclone)"
+# A second machine (its own HOME) with a genuine old-format copy of vault
+# "prod" from v3 (no marker). On Drive, the attacker replaced prod with a
+# downgraded, bit-flipped format 3 file, and added a vault this machine does
+# not have yet. rclone is a stand-in that maps "svm-gdrive:" to a folder.
+M1_HOME="$T_HOME" M1_SVM="$T_SVM"
+T_HOME="$WORK/home2" T_SVM="$WORK/home2/.svm"
+STUB="$WORK/stub"
+mkdir -p "$T_HOME" "$STUB/drive"
+cat > "$STUB/rclone" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Test stand-in for rclone: "svm-gdrive:<path>" is <this dir>/drive/<path>
+DRIVE="$(dirname "$0")/drive"
+map() { if [[ "$1" == svm-gdrive:* ]]; then printf '%s/%s' "$DRIVE" "${1#svm-gdrive:}"; else printf '%s' "$1"; fi; }
+args=()
+while (( $# )); do
+    case "$1" in
+        --config|--retries|--log-level|--log-file|--hash-type) shift 2 ;;
+        -*) shift ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+case "${args[0]}" in
+    config)  exit 0 ;;   # "config encryption --help": recent enough
+    version) echo "rclone v1.68.0 (test stub)" ;;
+    lsjson)
+        d=$(map "${args[1]}"); [[ -d "$d" ]] || exit 3
+        (cd "$d" && find . -type f | sed 's|^\./||' | while IFS= read -r f; do
+            printf '{"Path":"%s","Hashes":{"md5":"%s"}}\n' "$f" "$(md5sum < "$f" | cut -d' ' -f1)"
+        done) ;;
+    copyto)
+        src=$(map "${args[1]}"); dst=$(map "${args[2]}")
+        [[ -f "$src" ]] || exit 3
+        mkdir -p "$(dirname "$dst")" && cp -- "$src" "$dst" ;;
+    purge)   rm -rf -- "$(map "${args[1]}")" ;;
+    *)       echo "rclone stub: unsupported: ${args[*]}" >&2; exit 1 ;;
+esac
+STUB_EOF
+chmod 700 "$STUB/rclone"
+STUB_RCLONE="$STUB/rclone"
+
+P2="$T_SVM/vaults/prod"
+mkdir -m 700 "$T_SVM" "$T_SVM/vaults" "$P2"
+{
+    printf 'SVM:3.0:aes-256-cbc:sha512:1764000000:1000\n'
+    openssl enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha512 -salt -in "$DG/plain.txt" \
+        -pass fd:3 3< <(printf '%s' "$MASTER")
+} > "$P2/.vault.enc"
+chmod 600 "$P2/.vault.enc"
+answers "$MASTER" "$MASTER" q        # first start: master passphrase set
+svm
+local_md5=$(md5sum < "$P2/.vault.enc" | cut -d' ' -f1)
+
+mkdir -m 700 "$T_SVM/sync"
+printf 'remote=svm-gdrive\nfolder=svm\nvaults=all\nexclude=\n' > "$T_SVM/sync/sync.conf"
+: > "$T_SVM/sync/rclone.conf"
+printf 'stubkey' | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha512 -salt \
+    -out "$T_SVM/sync/rclone.key.enc" -pass fd:3 3< <(printf '%s' "$MASTER")
+printf 'prod %s %s\n' "$local_md5" "$(date +%s)" > "$T_SVM/sync/state"   # last synced = this copy
+chmod 600 "$T_SVM/sync/"*
+mkdir -p "$STUB/drive/svm/vaults/prod" "$STUB/drive/svm/vaults/fresh"
+cp "$T_SVM/.master_check" "$STUB/drive/svm/.master_check"
+cp "$DG/downgraded.enc" "$STUB/drive/svm/vaults/prod/.vault.enc"
+cp "$DG/downgraded.enc" "$STUB/drive/svm/vaults/fresh/.vault.enc"
+
+answers "$MASTER"
+svm --sync
+check "sync reports failure (exit 1)" test "$RC" -eq 1
+check "both Drive copies refused as old format" \
+    test "$(count 'old format without integrity check and may have been changed; not used')" -eq 2
+check "hint on how to get an upgraded copy" has "svm --import-legacy"
+check "local vault unchanged" test "$(md5sum < "$P2/.vault.enc" | cut -d' ' -f1)" = "$local_md5"
+check "no .before-sync copy made" test ! -e "$P2/.vault.enc.before-sync"
+check "vault new to this machine not created" test ! -e "$T_SVM/vaults/fresh/.vault.enc"
+check "security log: CRITICAL VAULT_LEGACY_REFUSED for the Drive copy" \
+    grep -q "\[CRITICAL\].*\[VAULT_LEGACY_REFUSED\] Drive copy of vault 'prod'" "$T_SVM/logs/.security.log"
+echo prod > "$T_SVM/.current_vault"
+answers "$MASTER" 5 "" q
+svm
+check "the local genuine old vault still opens, unchanged, with the warning" bash -c \
+    'grep -q "10.0.0.1" <<< "$1" && ! grep -q "10.0.0.0" <<< "$1" && grep -q "old file format" <<< "$1"' _ "$OUT"
+
+STUB_RCLONE=""
+T_HOME="$M1_HOME" T_SVM="$M1_SVM"
 
 # ----------------------------------------------------------------------------
 section "Logs: no addresses or usernames; rotation"

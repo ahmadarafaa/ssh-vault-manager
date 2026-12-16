@@ -48,6 +48,7 @@ svm --vault prod web01     # search only the "prod" vault (short: -v)
 svm --sync                 # sync all vaults with Google Drive
 svm --sync prod            # sync only the "prod" vault
 svm --sync-status          # what differs between this machine and Drive
+svm --import-legacy old.enc prod   # import an old-format vault file on purpose (see "Old vaults")
 svm --version              # version, installed commit and data directory
 svm --cleanup              # wipe temporary files left by an interrupted session
 ```
@@ -97,7 +98,7 @@ For each vault, SVM compares this machine, Drive and the last sync:
 | What changed | What happens |
 |--------------|--------------|
 | only this machine | uploaded |
-| only Drive | downloaded, after checking it opens with your master passphrase; the previous file is kept as `.vault.enc.before-sync` |
+| only Drive | downloaded, after checking it opens with your master passphrase and passes its integrity check (HMAC); the previous file is kept as `.vault.enc.before-sync`. A Drive copy in the old format (no HMAC) is never downloaded |
 | both | a conflict: from the menu you choose this copy, the Drive copy, or both (the Drive copy becomes a new vault named `<vault>-drive-<date>`). `svm --sync` skips it and reports it |
 | a vault deleted or renamed here | removed from Drive at the next sync, unless it was changed there meanwhile |
 | a vault deleted on Drive | from the menu you choose: upload it again, keep it only here (no longer synced), or delete it here too (an encrypted backup is kept in the data directory). `svm --sync` keeps it here and stops syncing it |
@@ -117,9 +118,15 @@ from `vault_backup_<date>.enc` or `.vault.enc.before-sync` in the vault
 folder, or from another machine.
 
 **"old file format"**: the vault was saved by SVM 3.0 or earlier and has no
-HMAC yet. It still opens; the next save (add, modify or remove a server)
-upgrades it. Upgrade SVM on every machine you sync with first: older
-versions cannot open upgraded vaults.
+HMAC yet. It still opens, because it was already on this machine; the next
+save (add, modify or remove a server) upgrades it. Upgrade SVM on every
+machine you sync with first: older versions cannot open upgraded vaults.
+
+**"not a vault this machine already had"**: an old-format file (no HMAC)
+that came from somewhere else: a Google Drive download, an import, or a file
+copied into `vaults/` after SVM was upgraded. SVM refuses it and logs a
+`CRITICAL` event, because a current vault with its HMAC removed looks
+exactly like one and can then be changed unnoticed.
 
 Decrypted data is wiped automatically when SVM exits, including on Ctrl+C,
 `kill`, a closed terminal or a dropped connection. If a session could not
@@ -169,6 +176,7 @@ shell profile. If you installed with `--data-dir`, the commands already set it.
 ├── <vault>_backup_<date>.enc        # encrypted copy of a deleted vault
 ├── .master_check                    # master passphrase verifier (PBKDF2)
 ├── .vault_registry                  # list of vaults
+├── .legacy_vaults                   # checksums of the old-format vaults found at the first start of this SVM version
 ├── .current_vault                   # the vault selected last
 ├── .login_attempts                  # failed logins, for the lockout
 └── tmp/                             # session files, only if $XDG_RUNTIME_DIR is unavailable

@@ -35,6 +35,12 @@ init_vault_system() {
     fi
     
     register_existing_vaults
+
+    # Before any vault is opened: which old-format vaults this machine had
+    if ! svm_record_legacy_vaults; then
+        ui_err "Failed to record the vaults in the old format ($SVM_LEGACY_LIST)."
+        return 1
+    fi
     
     log_security_event "VAULT_SYSTEM_INITIALIZED" "Vault management system initialized securely" "INFO"
 }
@@ -718,6 +724,8 @@ search_all_vaults() {
             shred -zfu "$tmp_file" 2>/dev/null || rm -f "$tmp_file"
             if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
                 ui_err "Skipped vault '$vault_name': it was modified (integrity check failed)"
+            elif [[ "$SVM_DECRYPT_STATUS" == unverified ]]; then
+                ui_err "Skipped vault '$vault_name': old format without integrity check, not known on this machine"
             fi
             continue
         fi

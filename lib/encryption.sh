@@ -20,10 +20,18 @@
 # before anything is decrypted.
 #
 # Older files have no MAC: format 2 ("SVM:<program version, e.g. 3.0>:<cipher>:
-# <digest>:<time>[:<iter>]") and format 1 (no header at all). They still open, with a warning, and are
-# rewritten in the current format on the next save. Once a vault in vaults/
-# has been stored or opened with a MAC, a marker file next to it makes svm
-# refuse the old format for it, so the MAC cannot be stripped off.
+# <digest>:<time>[:<iter>]") and format 1 (no header at all). Removing the MAC
+# line and rewriting the header as format 2 turns any format 3 file into one,
+# whose ciphertext can then be changed bit by bit (CBC) without being noticed.
+# So the old format is accepted only for the vaults this machine already had
+# in it: the first time this version starts, the SHA-256 of every old-format
+# vault in vaults/ is recorded in .legacy_vaults (and every vault that has a
+# MAC gets a marker). Exactly those files still open, with a warning, and are
+# rewritten in the current format on the next save. Any other old-format file
+# (a Drive download, an import, a file copied into vaults/ later) is refused
+# unless the user imports it on purpose (svm --import-legacy). Once a vault
+# in vaults/ has been stored or opened with a MAC, a marker file next to it
+# makes svm refuse the old format for it in any case.
 #
 # Passphrases and keys are never placed on a command line: they are handed to
 # openssl on file descriptor 3 or through a pipe, from the shell builtin
@@ -35,13 +43,18 @@ SVM_MAC_LABEL="SVM vault MAC key v1"
 SVM_KCV_LABEL="SVM vault key check v1"
 SVM_MAX_ITER=10000000       # refuse absurd iteration counts from a header
 SVM_MARKER_NAME=".vault.authenticated"
+# "<sha256> <vault name>" of the old-format vaults found at the first start
+# (see above). Its existence means that snapshot was taken.
+SVM_LEGACY_LIST="$base_vault_dir/.legacy_vaults"
 
-# Result of the last decrypt_vault: ok | legacy | badpass | modified | error
+# Result of the last decrypt_vault: ok | legacy | badpass | modified |
+# unverified (old format, not one of this machine's vaults: refused) | error
 SVM_DECRYPT_STATUS=""
 # MAC keys derived from the master passphrase this session ("salt:iter:digest"
 # -> key). Deriving one costs a full PBKDF2 run. Cleared by cleanup().
 declare -gA SVM_MAC_KEYS=()
 declare -gA SVM_LEGACY_WARNED=()   # files already warned about this session
+declare -gA SVM_REFUSED_LOGGED=()  # files whose refusal was logged this session
 SVM_KEY=""                         # output of _svm_mac_key
 SVM_KCV=""
 
@@ -174,6 +187,62 @@ _svm_mark_authenticated() {
     marker=$(_svm_vault_marker "$1")
     if [[ -n "$marker" && ! -f "$marker" ]]; then
         : > "$marker" && chmod 600 "$marker"
+    fi
+    return 0
+}
+
+# SHA-256 of a file, in hex
+_svm_sha256() {
+    local h
+    h=$(sha256sum < "$1") || return 1
+    printf '%s' "${h%% *}"
+}
+
+# Does the file start with a header of format 3 or later (one with a MAC)?
+# Says nothing about whether the MAC is right.
+_svm_header_has_mac() {
+    local header="" fmt=""
+    [[ "$(head -c 4 -- "$1" 2>/dev/null)" == "SVM:" ]] || return 1
+    IFS= read -r header < "$1" || true
+    IFS=':' read -r _ fmt _ <<<"$header"
+    _svm_format_has_mac "$fmt"
+}
+
+# Is this old-format file one of the vaults this machine had before it knew
+# about MACs? Only a vault file in vaults/<name>/ whose exact content was
+# recorded by svm_record_legacy_vaults qualifies.
+_svm_legacy_allowed() {
+    local f="$1" h hash
+    [[ -n "$(_svm_vault_marker "$f")" && -f "$SVM_LEGACY_LIST" ]] || return 1
+    h=$(_svm_sha256 "$f") || return 1
+    while read -r hash _; do
+        [[ "$hash" == "$h" ]] && return 0
+    done < "$SVM_LEGACY_LIST"
+    return 1
+}
+
+# Take the snapshot described at the top, once: at the first start of a
+# version that refuses old-format files from outside. Afterwards a new
+# old-format file in vaults/ is not trusted, whoever put it there.
+svm_record_legacy_vaults() {
+    [[ -e "$SVM_LEGACY_LIST" ]] && return 0
+    local f h tmp n=0
+    tmp=$(mktemp "$base_vault_dir/.legacy_vaults.XXXXXXXXXX") || return 1
+    for f in "$vaults_dir"/*/"${CONFIG[VAULT_NAME]}"; do
+        [[ -f "$f" ]] || continue
+        if _svm_header_has_mac "$f"; then
+            _svm_mark_authenticated "$f"
+        elif [[ ! -f "$(_svm_vault_marker "$f")" ]] && h=$(_svm_sha256 "$f"); then
+            printf '%s %s\n' "$h" "$(basename -- "$(dirname -- "$f")")" >> "$tmp"
+            n=$((n + 1))
+        fi
+    done
+    if ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$SVM_LEGACY_LIST"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if (( n > 0 )); then
+        log_security_event "LEGACY_VAULTS_RECORDED" "$n vault(s) in the old format recorded; they open until they are upgraded" "INFO"
     fi
     return 0
 }
@@ -391,6 +460,18 @@ encrypt_vault() {
     fi
 }
 
+# Report an old-format file that is not one of this machine's vaults
+_svm_report_unverified() {  # <label> <file>
+    ui_err "$1 is in the old file format, which has no integrity check, and it is"
+    ui_err "not a vault this machine already had. It was not opened: its contents"
+    ui_err "could have been changed (for example a server address)."
+    ui_hint "If it is your own file, import it on purpose: svm --import-legacy <file> <new vault name>" >&2
+    if [[ -z "${SVM_REFUSED_LOGGED[$2]:-}" ]]; then
+        SVM_REFUSED_LOGGED[$2]=1
+        log_security_event "VAULT_LEGACY_REFUSED" "$1 has no MAC (old format) and was not known on this machine; refused" "CRITICAL"
+    fi
+}
+
 # Report a file that failed its integrity check
 _svm_report_modified() {  # <label> <reason>
     log_security_event "VAULT_MODIFIED" "$1 was modified ($2); it was not decrypted" "CRITICAL"
@@ -400,14 +481,18 @@ _svm_report_modified() {  # <label> <reason>
 # Decrypt input_file into output_file using $passphrase.
 # Cipher, digest and iteration count are taken from the file header when
 # present, so changing the config does not lock you out of existing vaults.
-# A file with a MAC is decrypted only after the MAC matches. Sets
-# SVM_DECRYPT_STATUS (ok | legacy | badpass | modified | error); callers
-# should call svm_warn_legacy for "legacy".
-# Usage: decrypt_vault <input> <output> [label for messages]
+# A file with a MAC is decrypted only after the MAC matches. A file without
+# one only if it is one of this machine's old vaults (_svm_legacy_allowed),
+# or with --allow-legacy (svm --import-legacy only). Sets SVM_DECRYPT_STATUS
+# (ok | legacy | badpass | modified | unverified | error); callers should
+# call svm_warn_legacy for "legacy".
+# Usage: decrypt_vault <input> <output> [label for messages] [--allow-legacy]
 decrypt_vault() {
     local input_file="$1"
     local output_file="$2"
     local label="${3:-}"
+    local allow_legacy=false
+    [[ "${4:-}" == --allow-legacy ]] && allow_legacy=true
     local LC_ALL=C     # byte lengths below
     SVM_DECRYPT_STATUS=error
 
@@ -480,6 +565,13 @@ decrypt_vault() {
         # Already stored with a MAC once: the old format means it was stripped
         SVM_DECRYPT_STATUS=modified
         _svm_report_modified "$label" "old format without integrity check, but it had already been upgraded"
+        rm -f -- "$output_file" 2>/dev/null
+        return 1
+    elif [[ "$allow_legacy" != true ]] && ! _svm_legacy_allowed "$input_file"; then
+        # No MAC, and not a file this machine had: possibly a format 3 file
+        # with its MAC stripped. Not decrypted at all.
+        SVM_DECRYPT_STATUS=unverified
+        _svm_report_unverified "$label" "$input_file"
         rm -f -- "$output_file" 2>/dev/null
         return 1
     fi
@@ -560,7 +652,7 @@ check_file() {
         PASSPHRASE_TIMESTAMP=$(date +%s)
 
         if ! decrypt_vault "$servers_file" "$tmp_servers_file"; then
-            [[ "$SVM_DECRYPT_STATUS" == modified ]] ||
+            [[ "$SVM_DECRYPT_STATUS" == modified || "$SVM_DECRYPT_STATUS" == unverified ]] ||
                 ui_err "Failed to decrypt vault. Check your master passphrase."
             return 1
         fi

@@ -13,6 +13,9 @@
 #   svm --vault <name> <term>  search one vault (short: -v)
 #   svm --sync [vault]         sync all vaults (or one) with Google Drive
 #   svm --sync-status          what differs between here and Google Drive
+#   svm --import-legacy <file> <name>
+#                              import a vault file in the old format (no
+#                              integrity check) on purpose; stored with one
 #   svm --version              version and build details (no passphrase)
 #   svm --cleanup              wipe temp files of interrupted sessions
 #
@@ -108,8 +111,11 @@ main() {
     vault_arg=""
     sync_mode=""
     sync_vault=""
+    legacy_import=false
+    legacy_file=""
+    legacy_name=""
 
-    # [--vault NAME] TERM | --sync [VAULT] | --sync-status
+    # [--vault NAME] TERM | --sync [VAULT] | --sync-status | --import-legacy FILE NAME
     while [[ $# -gt 0 ]]; do
         case $1 in
             --sync)
@@ -123,6 +129,12 @@ main() {
             --sync-status)
                 sync_mode=status
                 shift
+                ;;
+            --import-legacy)
+                legacy_import=true
+                legacy_file="${2:-}"
+                legacy_name="${3:-}"
+                shift $(( $# < 3 ? $# : 3 ))
                 ;;
             --vault|-v)
                 vault_search_mode=true
@@ -142,6 +154,12 @@ main() {
     done
 
     init_vault_system
+
+    # svm --import-legacy FILE NAME: exit status 1 if nothing was imported
+    if [[ "$legacy_import" == true ]]; then
+        import_legacy_vault "$legacy_file" "$legacy_name" || SVM_EXIT_CODE=1
+        cleanup
+    fi
 
     # svm --sync / --sync-status: exit status 1 if anything failed or a
     # conflict is left (useful from cron or a systemd timer)
@@ -203,6 +221,10 @@ main() {
                 unset_secret "passphrase" 2>/dev/null || true
                 if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
                     ui_err "Vault '$current_vault_name' was modified (integrity check failed); not opened."
+                    exit 1
+                elif [[ "$SVM_DECRYPT_STATUS" == unverified ]]; then
+                    ui_err "Vault '$current_vault_name' is in the old format without integrity check and was not known on this machine; not opened."
+                    ui_hint "If it is your own file, import it on purpose: svm --import-legacy <file> <new vault name>"
                     exit 1
                 fi
                 ui_info "No servers found in vault '$current_vault_name'."

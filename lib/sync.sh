@@ -65,6 +65,7 @@ fi
 
 SYNC_KEY=""             # rclone config key, while unlocked (wiped on exit)
 SYNC_MSG=""             # reason of the last failed pull/push
+SYNC_LEGACY_REFUSED=false  # a Drive copy in the old format was refused
 SYNC_LOG=""             # rclone log of the running step, on a terminal only
 SYNC_SPIN_PID=""        # spinner process (killed by cleanup too)
 SYNC_CHOICE=""          # answer of _sync_ask_conflict / _sync_ask_removed
@@ -395,8 +396,11 @@ _sync_open_drive() {
     _sync_check_master
 }
 
-# Download a vault from Drive. It must open with the master passphrase before
-# it replaces the local file; the replaced file is kept as .vault.enc.before-sync.
+# Download a vault from Drive. It must open with the master passphrase and
+# pass its integrity check (format 3, MAC verified) before it replaces the
+# local file; the replaced file is kept as .vault.enc.before-sync. A file in
+# the old format (no MAC) is never used: anyone who can write to the Drive
+# folder could have made one from a real vault and changed it.
 _sync_pull() {
     local name="$1" dir="$vaults_dir/$1" enc dec tmp
     enc=$(create_svm_temp_file pull) && dec=$(create_svm_temp_file pull-check) || {
@@ -406,28 +410,26 @@ _sync_pull() {
         return 1
     fi
     passphrase="$master_passphrase"
-    if [[ "$(head -c 4 -- "$enc")" != "SVM:" ]] ||
-        ! decrypt_vault "$enc" "$dec" "Drive copy of vault '$name'" 2>/dev/null; then
+    # decrypt_vault refuses old-format files here (a temp file is never one
+    # of this machine's old vaults); anything but "ok" is refused regardless
+    if ! decrypt_vault "$enc" "$dec" "Drive copy of vault '$name'" 2>/dev/null ||
+        [[ "$SVM_DECRYPT_STATUS" != ok ]]; then
         shred -zfu -- "$enc" "$dec" 2>/dev/null; rm -f -- "$enc" "$dec"
-        if [[ "$SVM_DECRYPT_STATUS" == modified ]]; then
-            SYNC_MSG="the Drive copy was modified (integrity check failed); not used"
-        else
-            SYNC_MSG="the Drive copy does not open with the master passphrase; not used"
-            log_security_event "SYNC_PULL_REJECTED" "Drive copy of vault '$name' did not decrypt" "WARNING"
-        fi
+        case "$SVM_DECRYPT_STATUS" in
+            modified)
+                SYNC_MSG="the Drive copy was modified (integrity check failed); not used" ;;
+            unverified|legacy)
+                [[ "$SVM_DECRYPT_STATUS" == legacy ]] &&
+                    log_security_event "VAULT_LEGACY_REFUSED" "Drive copy of vault '$name' has no MAC (old format); refused" "CRITICAL"
+                SYNC_LEGACY_REFUSED=true
+                SYNC_MSG="the Drive copy is in the old format without integrity check and may have been changed; not used" ;;
+            *)
+                SYNC_MSG="the Drive copy does not open with the master passphrase; not used"
+                log_security_event "SYNC_PULL_REJECTED" "Drive copy of vault '$name' did not decrypt" "WARNING" ;;
+        esac
         return 1
     fi
     shred -zfu -- "$dec" 2>/dev/null || rm -f -- "$dec"
-    # Old format (no MAC): only accepted for a vault never seen with a MAC here
-    if [[ "$SVM_DECRYPT_STATUS" == legacy ]]; then
-        if [[ -f "$dir/$SVM_MARKER_NAME" ]]; then
-            shred -zfu -- "$enc" 2>/dev/null; rm -f -- "$enc"
-            SYNC_MSG="the Drive copy has no integrity check but this vault was already upgraded; not used"
-            log_security_event "VAULT_MODIFIED" "Drive copy of vault '$name' was downgraded to the old format; not used" "CRITICAL"
-            return 1
-        fi
-        svm_warn_legacy "$dir/$SYNC_FILE" "Drive copy of vault '$name'"
-    fi
 
     if [[ ! -d "$dir" ]] && ! mkdir -m 700 -- "$dir"; then
         SYNC_MSG="cannot create $dir"; return 1
@@ -439,7 +441,7 @@ _sync_pull() {
     if tmp=$(mktemp "$dir/.svm-write.XXXXXXXXXX") && cat -- "$enc" > "$tmp" &&
         chmod 600 "$tmp" && mv -f -- "$tmp" "$dir/$SYNC_FILE"; then
         rm -f -- "$enc"
-        [[ "$SVM_DECRYPT_STATUS" == ok ]] && _svm_mark_authenticated "$dir/$SYNC_FILE"
+        _svm_mark_authenticated "$dir/$SYNC_FILE"
         log_security_event "SYNC_PULL" "Vault '$name' downloaded from Google Drive" "INFO"
         return 0
     fi
@@ -866,6 +868,12 @@ sync_run() {
     _sync_save_state
     _sync_end
     [[ "$pulled_new" == true ]] && register_existing_vaults
+    if [[ "$SYNC_LEGACY_REFUSED" == true ]]; then
+        echo
+        ui_hint "A Drive copy in the old format (no integrity check) is never downloaded. Open and"
+        ui_hint "save that vault (add, modify or remove a server) on a machine that already has it,"
+        ui_hint "then sync there; or import a copy you trust: svm --import-legacy <file> <name>"
+    fi
 
     (( ${#names[@]} == 0 )) && ui_info "No vaults to sync."
     echo
