@@ -126,12 +126,63 @@ machine you sync with first: older versions cannot open upgraded vaults.
 that came from somewhere else: a Google Drive download, an import, or a file
 copied into `vaults/` after SVM was upgraded. SVM refuses it and logs a
 `CRITICAL` event, because a current vault with its HMAC removed looks
-exactly like one and can then be changed unnoticed.
+exactly like one and can then be changed unnoticed. See
+[Old vaults from another machine](#old-vaults-from-another-machine).
 
 Decrypted data is wiped automatically when SVM exits, including on Ctrl+C,
 `kill`, a closed terminal or a dropped connection. If a session could not
 clean up (`kill -9`, a crash, a power cut), the leftovers are wiped the next
 time SVM starts, or right away with `svm --cleanup`.
+
+## Security notes: what the integrity check does and does not cover
+
+Every vault file carries an HMAC that SVM checks before decrypting it. This
+section covers the two limits of that check.
+
+### Old vaults from another machine
+
+Vaults saved by SVM 3.0 or earlier have no HMAC. SVM opens one only if it was
+already in `vaults/` the first time this SVM version started (it records
+their checksums in `.legacy_vaults`), and upgrades it on the next save. An
+old-format file from anywhere else is refused and logged as `CRITICAL`:
+
+- a Google Drive download (`svm --sync`): the local vault stays as it is;
+- an import (`v`, then `4`);
+- a file copied or restored into `vaults/` later.
+
+To upgrade an old vault, use one of these:
+
+- **On a machine that already has it**: open the vault and save it once
+  (add, modify or remove a server), then sync. Drive gets the upgraded copy,
+  and every other machine can download it.
+- **From a file you trust** (a copy you made yourself, not one fetched from
+  Drive after someone else could have written to it):
+
+  ```sh
+  svm --import-legacy ~/old-vault.enc prod
+  ```
+
+  SVM warns you, asks you to type `yes`, and asks for the file's password
+  (Enter for the master passphrase). It then stores the vault as `prod` with
+  an HMAC and lists its servers. Check their addresses and users: SVM cannot
+  tell whether an old file was changed. Sync never does this for you.
+
+### Rollback: genuine is not the same as newest
+
+The HMAC proves that a vault file was written by SVM with your master
+passphrase. It does not prove that the file is the latest version. Someone
+who can write to the vault file can put back an older genuine copy, for
+example from Google Drive's version history or an old backup. SVM opens that
+copy without a warning, so a server whose address or password you changed
+since then gets its old details back.
+
+- Keep backups (`vault_backup_<date>.enc`, `<vault>_backup_<date>.enc`,
+  `.vault.enc.before-sync`, exports) where only you can write to them.
+- Restore a backup only if you know where it came from. After a restore, or
+  after a sync that downloads a vault you did not expect to change, check
+  the servers you changed recently.
+- Who can write to the Drive folder matters as much as who can read it. Do
+  not share it.
 
 ## Configuration
 
